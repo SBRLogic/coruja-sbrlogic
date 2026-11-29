@@ -1,0 +1,1268 @@
+// Coruja SBRLogic 🦉: decide se o Mac dorme ou fica acordado quando você fecha a tampa.
+// App de barra de menu num arquivo só. Build: ./build.sh (só precisa das Command Line Tools).
+//
+// Por baixo: sem monitor externo, o único jeito de o macOS não dormir de tampa fechada é
+// `pmset disablesleep 1`, que exige root (`caffeinate` não segura tampa fechada).
+// Na primeira vez o app pede senha de admin e libera só esse comando (ver `Permissao`).
+
+import AppKit
+import IOKit
+import IOKit.ps
+import IOKit.pwr_mgt
+import ServiceManagement
+import SwiftUI
+import UserNotifications
+
+// MARK: - Entrada
+
+@main
+enum Entrada {
+    @MainActor static func main() {
+        let args = CommandLine.arguments
+        if args.count > 2, args[1] == "--desenhos" { Desenho.exportar(para: args[2]); return }
+        if args.count > 2, args[1] == "--previa" { Previa.salvar(em: args[2]); return }
+        if args.contains("--teste") { exit(Teste.rodar()) }
+        CorujaApp.main()
+    }
+}
+
+struct CorujaApp: App {
+    @NSApplicationDelegateAdaptor(Delegado.self) private var delegado
+    @StateObject private var c = Coruja.shared
+
+    var body: some Scene {
+        MenuBarExtra {
+            Painel(c: c)
+        } label: {
+            Image(nsImage: Desenho.barra(acordada: c.acordada))
+        }
+        .menuBarExtraStyle(.window)
+    }
+}
+
+final class Delegado: NSObject, NSApplicationDelegate {
+    private var sinal: DispatchSourceSignal?
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        // `pkill Coruja` também passa pelo encerramento normal, que devolve o sono.
+        signal(SIGTERM, SIG_IGN)
+        let s = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .main)
+        s.setEventHandler { MainActor.assumeIsolated { NSApp.terminate(nil) } }
+        s.resume()
+        sinal = s
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        Coruja.shared.aoSair()
+    }
+}
+
+// MARK: - Modos
+
+enum Modo: String, CaseIterable, Identifiable {
+    case dormir, acordado, tomada, tempo, processo
+    var id: String { rawValue }
+
+    var icone: String {
+        switch self {
+        case .dormir: "moon.zzz.fill"
+        case .acordado: "eye.fill"
+        case .tomada: "powerplug.fill"
+        case .tempo: "timer"
+        case .processo: "terminal.fill"
+        }
+    }
+
+    var titulo: String {
+        switch self {
+        case .dormir: "Dormir ao fechar"
+        case .acordado: "Ficar acordado"
+        case .tomada: "Só na tomada"
+        case .tempo: "Por um tempo"
+        case .processo: "Até um processo terminar"
+        }
+    }
+
+    var detalhe: String {
+        switch self {
+        case .dormir: "Padrão do macOS"
+        case .acordado: "Tampa fechada e tudo rodando"
+        case .tomada: "No carregador fica, na bateria dorme"
+        case .tempo: "Acabou o tempo, o Mac dorme sozinho"
+        case .processo: "Terminou o processo, o Mac dorme"
+        }
+    }
+}
+
+// MARK: - O cérebro
+
+@MainActor
+final class Coruja: ObservableObject {
+    static let shared = Coruja()
+
+    @Published private(set) var leitura = Leitura()
+    @Published private(set) var modo: Modo = .dormir
+    @Published private(set) var prazo: Date?
+    @Published private(set) var alvo: Proc?
+    @Published private(set) var trava: String?
+    @Published private(set) var pendente = false
+    @Published private(set) var autorizado = false
+    @Published private(set) var autorizando = false
+    @Published private(set) var diario: [Sessao] = []
+    @Published var erro: String?
+
+    @Published var travarAoFechar = true { didSet { ud.set(travarAoFechar, forKey: "travar") } }
+    @Published var piar = true { didSet { ud.set(piar, forKey: "piar") } }
+    @Published var guardaCalor = true { didSet { ud.set(guardaCalor, forKey: "calor"); tick() } }
+    @Published var bateriaMin = 15 { didSet { ud.set(bateriaMin, forKey: "bateriaMin"); tick() } }
+    @Published var cafezinho = false { didSet { ud.set(cafezinho, forKey: "cafe"); cafe() } }
+
+    // Estado só da tela. Fica aqui porque no SDK novo @State virou macro, e a macro só vem com o Xcode.
+    @Published var processos: [Proc] = []
+    @Published var escolhendo = false
+    @Published var piscando = false
+
+    private let ud = UserDefaults.standard
+    private var relogio: Timer?
+    private var ultimaTentativa: (valor: Bool, quando: Date)?
+    private var ultimaTampa = false
+    private var segurarAte: Date?
+    private var sessao: Sessao?
+    private var cafeID: IOPMAssertionID = 0
+    private var atividade: NSObjectProtocol?
+
+    init() {
+        ud.register(defaults: ["travar": true, "piar": true, "calor": true, "bateriaMin": 15])
+        leitura = Sensor.ler()
+        ultimaTampa = leitura.tampaFechada
+        autorizado = Permissao.instalada
+        if let salvo = ud.string(forKey: "modo"), let m = Modo(rawValue: salvo) {
+            modo = m
+        } else { // 1ª vez: respeita o que o Mac já faz hoje, e guarda pra sobreviver a um reinício
+            modo = leitura.sonoDesligado ? .acordado : .dormir
+            ud.set(modo.rawValue, forKey: "modo")
+        }
+        travarAoFechar = ud.bool(forKey: "travar")
+        piar = ud.bool(forKey: "piar")
+        guardaCalor = ud.bool(forKey: "calor")
+        bateriaMin = ud.integer(forKey: "bateriaMin")
+        cafezinho = ud.bool(forKey: "cafe") // o didSet já liga o cafezinho se estava ligado
+        if let dados = ud.data(forKey: "diario"), let d = try? JSONDecoder().decode([Sessao].self, from: dados) {
+            diario = d
+        }
+
+        // Sem App Nap: as proteções precisam rodar na hora certa mesmo de tampa fechada.
+        atividade = ProcessInfo.processInfo.beginActivity(
+            options: .userInitiatedAllowingIdleSystemSleep, reason: "Coruja de olho na tampa e na bateria")
+        relogio = Timer.scheduledTimer(withTimeInterval: 3, repeats: true) { _ in
+            MainActor.assumeIsolated { Coruja.shared.tick() }
+        }
+        Tampa.observar { fechada in Coruja.shared.tampaMudou(fechada: fechada) }
+        let nc = NSWorkspace.shared.notificationCenter
+        nc.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: .main) { _ in
+            MainActor.assumeIsolated { Coruja.shared.vaiDormir() }
+        }
+        nc.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { _ in
+            MainActor.assumeIsolated { Coruja.shared.acordou() }
+        }
+        tick()
+    }
+
+    // MARK: O que a tela mostra
+
+    /// Monitor externo + tomada: o próprio macOS já não dorme de tampa fechada (modo clamshell).
+    var nativo: Bool { leitura.monitorExterno && leitura.naTomada }
+    /// Se fechar a tampa agora, o Mac continua ligado?
+    var acordada: Bool { leitura.sonoDesligado || nativo }
+
+    var titulo: String {
+        if leitura.sonoDesligado { return "Pode fechar a tampa" }
+        if nativo { return "Modo monitor" }
+        return "Fechou, dormiu"
+    }
+
+    var frase: String {
+        if let trava { return trava }
+        if leitura.sonoDesligado {
+            switch modo {
+            case .acordado: return "O Mac segue ligado de tampa fechada até você mudar aqui."
+            case .tomada: return "Tá na tomada, então eu seguro o Mac ligado."
+            case .tempo:
+                let fim = prazo ?? Date()
+                return "Fico acordada até \(Fmt.hora(fim)), faltam \(Fmt.duracao(fim.timeIntervalSinceNow))."
+            case .processo: return "Fico acordada até “\(alvo?.nome ?? "o processo")” terminar. Aí o Mac dorme."
+            case .dormir:
+                return autorizado
+                    ? "Devolvendo o sono normal…"
+                    : "O sono está desligado no sistema (alguém rodou pmset). Autorize que eu devolvo."
+            }
+        }
+        if nativo { return "Monitor externo + tomada: o próprio macOS já segura o Mac ligado de tampa fechada." }
+        if pendente { return "Falta autorizar pra eu segurar o Mac acordado." }
+        if modo == .tomada { return "Na bateria eu deixo dormir. Pluga na tomada que eu seguro." }
+        return "Fechar a tampa põe o Mac pra dormir, como sempre."
+    }
+
+    func detalhe(_ m: Modo) -> String {
+        guard m == modo else { return m.detalhe }
+        switch m {
+        case .dormir: return m.detalhe
+        case .acordado: return "Durmo se a bateria chegar a \(bateriaMin)%"
+        case .tomada: return leitura.naTomada ? "Na tomada agora: seguro acordado" : "Na bateria agora: deixo dormir"
+        case .tempo: return prazo.map { "Até \(Fmt.hora($0)) · faltam \(Fmt.duracao($0.timeIntervalSinceNow))" } ?? m.detalhe
+        case .processo: return alvo.map { "Até “\($0.nome)” terminar" } ?? m.detalhe
+        }
+    }
+
+    // MARK: Ações
+
+    func tocou(_ m: Modo) {
+        if m == .tempo {
+            if modo != .tempo { porTempo(3600) }
+            return
+        }
+        definir(m)
+        aplicarAgora()
+    }
+
+    func porTempo(_ segundos: TimeInterval) {
+        definir(.tempo)
+        prazo = Date() + segundos
+        aplicarAgora()
+    }
+
+    func vigiar(_ p: Proc) {
+        definir(.processo)
+        alvo = p
+        aplicarAgora()
+    }
+
+    func dormirJa() {
+        if leitura.sonoDesligado {
+            guard autorizado else {
+                erro = "O sono está desligado no sistema. Autorize e eu consigo pôr o Mac pra dormir."
+                return
+            }
+            sudoPmset(false)
+        }
+        dormirAgora()
+    }
+
+    func apagarTela() { Shell.rodar("/usr/bin/pmset", ["displaysleepnow"]) }
+
+    func autorizar() {
+        guard !autorizando else { return }
+        autorizando = true
+        Task.detached {
+            let ok = Permissao.instalar()
+            await MainActor.run {
+                let c = Coruja.shared
+                c.autorizando = false
+                c.autorizado = Permissao.instalada
+                if !ok, !c.autorizado { c.erro = "Sem autorização eu só consigo olhar, não mexer." }
+                c.ultimaTentativa = nil
+                c.tick()
+            }
+        }
+    }
+
+    func desautorizar() {
+        Task.detached {
+            let ok = Permissao.remover()
+            await MainActor.run {
+                let c = Coruja.shared
+                c.autorizado = Permissao.instalada
+                if ok { c.definir(.dormir) }
+                c.tick()
+            }
+        }
+    }
+
+    var abreNoLogin: Bool {
+        get { SMAppService.mainApp.status == .enabled }
+        set {
+            do {
+                if newValue { try SMAppService.mainApp.register() } else { try SMAppService.mainApp.unregister() }
+            } catch {
+                erro = "Não consegui mexer no login: \(error.localizedDescription)"
+            }
+            objectWillChange.send()
+        }
+    }
+
+    /// Saiu do app: o Mac volta a dormir ao fechar a tampa (ninguém fica vigiando a bateria).
+    func aoSair() {
+        guard autorizado, Sensor.prop("SleepDisabled") == true else { return }
+        sudoPmset(false)
+    }
+
+    // MARK: O relógio (a cada 3 s)
+
+    func tick() {
+        leitura = Sensor.ler()
+        autorizado = Permissao.instalada // percebe se alguém criou ou apagou o arquivo por fora
+        if leitura.tampaFechada != ultimaTampa { tampaMudou(fechada: leitura.tampaFechada) }
+        if let s = segurarAte, s > Date() { return } // acabou de mandar dormir: não atrapalha
+
+        let vivo = alvo.map { Proc.vivo($0.pid) } ?? false
+        if modo == .tempo, (prazo ?? .distantPast) <= Date() {
+            encerrar("Acabou o tempo que você deu. Fui dormir.")
+        } else if modo == .processo, !vivo {
+            encerrar("“\(alvo?.nome ?? "O processo")” terminou. Fui dormir.")
+        }
+
+        let d = Self.decidir(modo: modo, naTomada: leitura.naTomada, bateria: leitura.bateria,
+                             bateriaMin: bateriaMin, calor: leitura.calor, guardaCalor: guardaCalor,
+                             agora: Date(), prazo: prazo, alvoVivo: vivo)
+        if let t = d.trava, t != trava, leitura.tampaFechada { Aviso.mandar("Coruja deixou o Mac dormir", t) }
+        trava = d.trava
+        if d.acordado != leitura.sonoDesligado {
+            let segurava = leitura.sonoDesligado
+            aplicar(d.acordado)
+            // A tampa já estava fechada: só religar o sono não basta, tem que mandar dormir.
+            if segurava, !leitura.sonoDesligado, leitura.tampaFechada, !nativo { dormirAgora() }
+        }
+        pendente = d.acordado != leitura.sonoDesligado
+    }
+
+    /// A regra inteira numa função pura: o modo diz se quer ficar acordado, as proteções podem vetar.
+    nonisolated static func decidir(modo: Modo, naTomada: Bool, bateria: Int?, bateriaMin: Int,
+                                    calor: ProcessInfo.ThermalState, guardaCalor: Bool,
+                                    agora: Date, prazo: Date?, alvoVivo: Bool) -> (acordado: Bool, trava: String?) {
+        let quer: Bool
+        switch modo {
+        case .dormir: quer = false
+        case .acordado: quer = true
+        case .tomada: quer = naTomada
+        case .tempo: quer = (prazo ?? .distantPast) > agora
+        case .processo: quer = alvoVivo
+        }
+        guard quer else { return (false, nil) }
+        if !naTomada, let b = bateria, b <= bateriaMin {
+            return (false, "Bateria em \(b)%: deixei o Mac dormir pra não apagar de vez.")
+        }
+        if guardaCalor, calor == .serious || calor == .critical {
+            return (false, "O Mac esquentou demais: deixei dormir pra esfriar.")
+        }
+        return (true, nil)
+    }
+
+    // MARK: Tampa e sono
+
+    func tampaMudou(fechada: Bool) {
+        guard fechada != ultimaTampa else { return }
+        ultimaTampa = fechada
+        leitura = Sensor.ler()
+        if fechada {
+            sessao = Sessao(fechou: Date(), bateriaAntes: leitura.bateria)
+            if leitura.sonoDesligado, !nativo {
+                if travarAoFechar { Tela.travar() }
+                if piar { Som.piar() }
+            }
+        } else if var s = sessao {
+            s.abriu = Date()
+            s.bateriaDepois = leitura.bateria
+            sessao = nil
+            diario = Array(([s] + diario).prefix(20))
+            if let dados = try? JSONEncoder().encode(diario) { ud.set(dados, forKey: "diario") }
+            if s.duracao >= 120 { Aviso.mandar("Tampa aberta", s.resumoAviso) }
+        }
+    }
+
+    func vaiDormir() {
+        if sessao == nil, Sensor.prop("AppleClamshellState") == true {
+            sessao = Sessao(fechou: Date(), bateriaAntes: leitura.bateria)
+            ultimaTampa = true
+        }
+        sessao?.dormiu = true
+    }
+
+    func acordou() {
+        segurarAte = nil
+        ultimaTentativa = nil
+        tick()
+    }
+
+    // MARK: Miúdos
+
+    private func definir(_ m: Modo) {
+        modo = m
+        if m != .tempo { prazo = nil }
+        if m != .processo { alvo = nil }
+        // Tempo e processo não sobrevivem a um reinício (o prazo vence, o pid muda): volta pro normal.
+        ud.set(m == .tempo || m == .processo ? Modo.dormir.rawValue : m.rawValue, forKey: "modo")
+    }
+
+    private func aplicarAgora() {
+        erro = nil
+        ultimaTentativa = nil
+        segurarAte = nil
+        tick()
+        if pendente, !autorizado { autorizar() } // só pede senha quando você clicou em algo
+    }
+
+    private func aplicar(_ desligarSono: Bool) {
+        guard autorizado else { return }
+        if let u = ultimaTentativa, u.valor == desligarSono, Date().timeIntervalSince(u.quando) < 30 { return }
+        ultimaTentativa = (desligarSono, Date())
+        let r = sudoPmset(desligarSono)
+        erro = r.ok ? nil : "Não consegui mexer no sono: \(r.saida.trimmingCharacters(in: .whitespacesAndNewlines))"
+    }
+
+    @discardableResult
+    private func sudoPmset(_ desligarSono: Bool) -> (ok: Bool, saida: String) {
+        let r = Shell.rodar("/usr/bin/sudo", ["-n", "/usr/bin/pmset", "-a", "disablesleep", desligarSono ? "1" : "0"])
+        if r.ok { leitura.sonoDesligado = desligarSono }
+        return r
+    }
+
+    private func dormirAgora() {
+        segurarAte = Date() + 20
+        Shell.rodar("/usr/bin/pmset", ["sleepnow"])
+    }
+
+    private func encerrar(_ motivo: String) {
+        definir(.dormir)
+        Aviso.mandar("Coruja foi dormir", motivo)
+    }
+
+    private func cafe() {
+        if cafezinho, cafeID == 0 {
+            IOPMAssertionCreateWithName(kIOPMAssertionTypePreventUserIdleDisplaySleep as CFString,
+                                        IOPMAssertionLevel(kIOPMAssertionLevelOn), "Coruja SBRLogic: cafezinho" as CFString, &cafeID)
+        } else if !cafezinho, cafeID != 0 {
+            IOPMAssertionRelease(cafeID)
+            cafeID = 0
+        }
+    }
+
+    nonisolated static func iconeBateria(_ n: Int) -> String {
+        switch n {
+        case 88...: "battery.100percent"
+        case 63...: "battery.75percent"
+        case 38...: "battery.50percent"
+        case 13...: "battery.25percent"
+        default: "battery.0percent"
+        }
+    }
+
+    nonisolated static func textoCalor(_ t: ProcessInfo.ThermalState) -> String {
+        switch t {
+        case .nominal: "Fresco"
+        case .fair: "Morno"
+        case .serious: "Quente"
+        case .critical: "Pelando"
+        @unknown default: "?"
+        }
+    }
+}
+
+// MARK: - Sensores
+
+struct Leitura {
+    var tampaExiste = false
+    var tampaFechada = false
+    var sonoDesligado = false
+    var naTomada = true
+    var bateria: Int?
+    var calor: ProcessInfo.ThermalState = .nominal
+    var monitorExterno = false
+}
+
+enum Sensor {
+    static let raiz = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("IOPMrootDomain"))
+
+    static func prop(_ nome: String) -> Bool? {
+        IORegistryEntryCreateCFProperty(raiz, nome as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue() as? Bool
+    }
+
+    @MainActor static func ler() -> Leitura {
+        var l = Leitura()
+        let tampa = prop("AppleClamshellState")
+        l.tampaExiste = tampa != nil
+        l.tampaFechada = tampa ?? false
+        l.sonoDesligado = prop("SleepDisabled") ?? false // o mesmo valor que o `pmset -g` mostra
+        (l.naTomada, l.bateria) = energia()
+        l.calor = ProcessInfo.processInfo.thermalState
+        l.monitorExterno = NSScreen.screens.contains { tela in
+            guard let n = tela.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber else { return false }
+            return CGDisplayIsBuiltin(n.uint32Value) == 0
+        }
+        return l
+    }
+
+    static func energia() -> (Bool, Int?) {
+        guard let snap = IOPSCopyPowerSourcesInfo()?.takeRetainedValue() else { return (true, nil) }
+        let fonte = IOPSGetProvidingPowerSourceType(snap)?.takeUnretainedValue() as String?
+        var nivel: Int?
+        let lista = (IOPSCopyPowerSourcesList(snap)?.takeRetainedValue() as? [AnyObject]) ?? []
+        for ps in lista {
+            guard let d = IOPSGetPowerSourceDescription(snap, ps)?.takeUnretainedValue() as? [String: Any],
+                  d[kIOPSTypeKey] as? String == kIOPSInternalBatteryType,
+                  let atual = d[kIOPSCurrentCapacityKey] as? Int,
+                  let maximo = d[kIOPSMaxCapacityKey] as? Int, maximo > 0 else { continue }
+            nivel = atual * 100 / maximo
+        }
+        return (fonte != kIOPMBatteryPowerKey, nivel)
+    }
+}
+
+/// Avisa na hora que a tampa abre ou fecha (mensagem kIOPMMessageClamshellStateChange do kernel).
+enum Tampa {
+    nonisolated(unsafe) private static var aoMudar: (@MainActor (Bool) -> Void)?
+    nonisolated(unsafe) private static var inscricao: io_object_t = 0
+
+    static func observar(_ f: @escaping @MainActor (Bool) -> Void) {
+        aoMudar = f
+        guard let porta = IONotificationPortCreate(kIOMainPortDefault) else { return }
+        IONotificationPortSetDispatchQueue(porta, .main)
+        IOServiceAddInterestNotification(porta, Sensor.raiz, kIOGeneralInterest, { _, _, tipo, arg in
+            guard tipo == 0xE003_4100 else { return } // iokit_family_msg(sub_iokit_powermanagement, 0x100)
+            let fechada = UInt(bitPattern: arg) & 1 != 0
+            MainActor.assumeIsolated { Tampa.aoMudar?(fechada) }
+        }, nil, &inscricao)
+    }
+}
+
+// MARK: - Processos, diário, permissão e afins
+
+struct Proc: Identifiable, Equatable {
+    let pid: Int32
+    let nome: String
+    let cpu: Double
+    var id: Int32 { pid }
+
+    static func vivo(_ pid: Int32) -> Bool { kill(pid, 0) == 0 || errno == EPERM }
+
+    /// Seus processos que mais comem CPU agora (o trabalho longo quase sempre está aqui).
+    @MainActor static func pesados() -> [Proc] {
+        let saida = Shell.rodar("/bin/ps", ["-U", String(getuid()), "-o", "pid=,pcpu=,args=", "-r"]).saida
+        var lista: [Proc] = []
+        for linha in saida.split(separator: "\n") {
+            let c = linha.split(separator: " ", maxSplits: 2, omittingEmptySubsequences: true)
+            guard c.count == 3, let pid = Int32(c[0]), pid != getpid(),
+                  let cpu = Double(c[1].replacingOccurrences(of: ",", with: ".")) else { continue }
+            let nome = NSRunningApplication(processIdentifier: pid)?.localizedName ?? nomeAmigavel(String(c[2]))
+            if ignorar.contains(nome) || lista.contains(where: { $0.nome == nome }) { continue }
+            lista.append(Proc(pid: pid, nome: nome, cpu: cpu))
+            if lista.count == 6 { break }
+        }
+        return lista
+    }
+
+    static let ignorar: Set<String> = ["ps", "Coruja", "WindowServer", "launchd", "mds_stores", "mdworker_shared",
+                                       "Finder", "Dock", "SystemUIServer", "ControlCenter"]
+    static let interpretadores: Set<String> = ["python", "Python", "node", "ruby", "perl", "bash", "zsh", "sh",
+                                               "java", "uv", "uvx", "npx", "deno", "bun"]
+
+    /// "/x/.venv/bin/python3.12 /x/.venv/bin/dbt run --select y" → "dbt run"
+    static func nomeAmigavel(_ args: String) -> String {
+        let partes = args.split(separator: " ").map(String.init)
+        guard let primeiro = partes.first else { return args }
+        var nome = (primeiro as NSString).lastPathComponent
+        let base = nome.replacingOccurrences(of: #"[\d.]+$"#, with: "", options: .regularExpression)
+        if interpretadores.contains(base), let i = partes.indices.dropFirst().first(where: { !partes[$0].hasPrefix("-") }) {
+            nome = (partes[i] as NSString).lastPathComponent
+            if i + 1 < partes.count, !partes[i + 1].hasPrefix("-") { nome += " " + partes[i + 1] }
+        }
+        return String(nome.prefix(30))
+    }
+}
+
+/// Uma vez que a tampa fechou e abriu.
+struct Sessao: Codable, Identifiable {
+    var fechou: Date
+    var abriu: Date?
+    var bateriaAntes: Int?
+    var bateriaDepois: Int?
+    var dormiu = false
+    var id: Date { fechou }
+    var duracao: TimeInterval { (abriu ?? Date()).timeIntervalSince(fechou) }
+
+    private var bateria: String? {
+        guard let a = bateriaAntes, let d = bateriaDepois else { return nil }
+        return a == d ? "bateria igual" : "\(a)% → \(d)%"
+    }
+
+    var resumo: String {
+        ([Fmt.quando(fechou), Fmt.duracao(duracao), bateria].compactMap { $0 } + [dormiu ? "dormiu" : "ficou acordado"])
+            .joined(separator: " · ")
+    }
+
+    var resumoAviso: String {
+        (["Ficou \(Fmt.duracao(duracao)) fechada", bateria].compactMap { $0 } + [dormiu ? "dormiu" : "ficou acordado"])
+            .joined(separator: " · ")
+    }
+}
+
+/// A única coisa que precisa de root é `pmset disablesleep`. Libera só esse comando, sem senha, pro seu usuário.
+enum Permissao {
+    static let arquivo = "/private/etc/sudoers.d/coruja"
+    static var instalada: Bool { FileManager.default.fileExists(atPath: arquivo) }
+
+    static func instalar() -> Bool {
+        let usuario = NSUserName()
+        guard usuario.range(of: "^[A-Za-z0-9._-]+$", options: .regularExpression) != nil else { return false }
+        let regra = "\(usuario) ALL=(root) NOPASSWD: /usr/bin/pmset -a disablesleep 0, /usr/bin/pmset -a disablesleep 1"
+        let sh = """
+        t=$(/usr/bin/mktemp) && printf '%s\\n' '\(regra)' > "$t" && /usr/sbin/visudo -cf "$t" >/dev/null \
+        && /usr/bin/install -m 0440 -o root -g wheel "$t" \(arquivo); s=$?; /bin/rm -f "$t"; exit $s
+        """
+        return admin(sh, aviso: "A Coruja SBRLogic quer liberar só o comando “pmset disablesleep” pro seu usuário. Nada além disso.")
+    }
+
+    static func remover() -> Bool {
+        admin("/bin/rm -f \(arquivo); /usr/bin/pmset -a disablesleep 0",
+              aviso: "A Coruja SBRLogic vai apagar a autorização e devolver o sono normal do Mac.")
+    }
+
+    /// Pede a senha de admin na janela padrão do macOS (quem digita é você).
+    private static func admin(_ sh: String, aviso: String) -> Bool {
+        let script = "do shell script \(aspas(sh)) with prompt \(aspas(aviso)) with administrator privileges"
+        return Shell.rodar("/usr/bin/osascript", ["-e", script]).ok
+    }
+
+    private static func aspas(_ s: String) -> String {
+        "\"" + s.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"") + "\""
+    }
+}
+
+enum Shell {
+    @discardableResult
+    static func rodar(_ programa: String, _ args: [String]) -> (ok: Bool, saida: String) {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: programa)
+        p.arguments = args
+        let cano = Pipe()
+        p.standardOutput = cano
+        p.standardError = cano
+        do { try p.run() } catch { return (false, error.localizedDescription) }
+        let dados = cano.fileHandleForReading.readDataToEndOfFile()
+        p.waitUntilExit()
+        return (p.terminationStatus == 0, String(decoding: dados, as: UTF8.self))
+    }
+}
+
+enum Tela {
+    private typealias Trava = @convention(c) () -> Int32
+    private static let trava: Trava? = {
+        guard let h = dlopen("/System/Library/PrivateFrameworks/login.framework/Versions/Current/login", RTLD_LAZY),
+              let f = dlsym(h, "SACLockScreenImmediate") else { return nil }
+        return unsafeBitCast(f, to: Trava.self)
+    }()
+
+    static var travaDisponivel: Bool { trava != nil }
+
+    /// Tranca a sessão na hora (o mesmo que ⌃⌘Q).
+    static func travar() {
+        if let trava { _ = trava() } else { Shell.rodar("/usr/bin/pmset", ["displaysleepnow"]) }
+    }
+}
+
+/// "Hu-huuu": piado de coruja sintetizado na hora, sem arquivo de som.
+enum Som {
+    @MainActor private static var tocando: NSSound?
+
+    @MainActor static func piar() {
+        tocando = NSSound(data: wav())
+        tocando?.play()
+    }
+
+    static func wav() -> Data {
+        let taxa = 44_100.0
+        var amostras: [Int16] = []
+        func hu(_ duracao: Double, de f0: Double, para f1: Double, volume: Double) {
+            let n = Int(duracao * taxa)
+            var fase = 0.0
+            for i in 0..<n {
+                let t = Double(i) / Double(n)
+                fase += 2 * .pi * (f0 + (f1 - f0) * t) / taxa
+                let envelope = pow(sin(.pi * t), 2)
+                let v = (sin(fase) + 0.3 * sin(2 * fase) + 0.1 * sin(3 * fase)) * envelope * volume
+                amostras.append(Int16(max(-1, min(1, v)) * 32_000))
+            }
+        }
+        hu(0.16, de: 370, para: 410, volume: 0.30)
+        amostras += [Int16](repeating: 0, count: Int(0.08 * taxa))
+        hu(0.45, de: 420, para: 340, volume: 0.42)
+
+        var d = Data()
+        func u32(_ v: UInt32) { withUnsafeBytes(of: v.littleEndian) { d.append(contentsOf: $0) } }
+        func u16(_ v: UInt16) { withUnsafeBytes(of: v.littleEndian) { d.append(contentsOf: $0) } }
+        let bytes = UInt32(amostras.count * 2)
+        d.append(contentsOf: Array("RIFF".utf8)); u32(36 + bytes)
+        d.append(contentsOf: Array("WAVEfmt ".utf8)); u32(16); u16(1); u16(1); u32(44_100); u32(88_200); u16(2); u16(16)
+        d.append(contentsOf: Array("data".utf8)); u32(bytes)
+        amostras.withUnsafeBytes { d.append(contentsOf: $0) }
+        return d
+    }
+}
+
+enum Aviso {
+    static func mandar(_ titulo: String, _ corpo: String) {
+        let centro = UNUserNotificationCenter.current()
+        centro.requestAuthorization(options: [.alert, .sound]) { ok, _ in
+            guard ok else { return }
+            let conteudo = UNMutableNotificationContent()
+            conteudo.title = titulo
+            conteudo.body = corpo
+            centro.add(UNNotificationRequest(identifier: UUID().uuidString, content: conteudo, trigger: nil))
+        }
+    }
+}
+
+enum Fmt {
+    static func duracao(_ s: TimeInterval) -> String {
+        let seg = max(0, s)
+        let m = Int(seg / 60)
+        if m < 1 { return "\(Int(seg))s" }
+        if m < 60 { return "\(m) min" }
+        return String(format: "%dh%02d", m / 60, m % 60)
+    }
+
+    static func hora(_ d: Date) -> String { d.formatted(date: .omitted, time: .shortened) }
+
+    static func quando(_ d: Date) -> String {
+        let cal = Calendar.current
+        if cal.isDateInToday(d) { return "hoje \(hora(d))" }
+        if cal.isDateInYesterday(d) { return "ontem \(hora(d))" }
+        return d.formatted(.dateTime.day().month(.twoDigits)) + " \(hora(d))"
+    }
+}
+
+// MARK: - Painel (abre ao clicar na coruja da barra)
+
+struct Painel: View {
+    @ObservedObject var c: Coruja
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            cabecalho
+            if !c.autorizado { autorizacao }
+            if let erro = c.erro {
+                Text(erro).font(.system(size: 11)).foregroundStyle(.red).fixedSize(horizontal: false, vertical: true)
+            }
+            VStack(spacing: 4) { ForEach(Modo.allCases) { linha($0) } }
+            situacao
+            Divider()
+            opcoes
+            if !c.diario.isEmpty {
+                Divider()
+                diario
+            }
+            Divider()
+            rodape
+        }
+        .padding(14)
+        .frame(width: 330)
+    }
+
+    private var cabecalho: some View {
+        HStack(spacing: 12) {
+            Image(nsImage: Desenho.cabecalho(olhosAbertos: c.acordada && !c.piscando))
+                .frame(width: 46, height: 46)
+                .overlay(alignment: .topTrailing) {
+                    if !c.acordada {
+                        Text("z").font(.system(size: 9, weight: .heavy, design: .rounded)).offset(x: 5, y: 0)
+                        Text("z").font(.system(size: 12, weight: .heavy, design: .rounded)).offset(x: 12, y: -9)
+                    }
+                }
+                .foregroundStyle(.secondary)
+                .task { // pisca de vez em quando
+                    while !Task.isCancelled {
+                        try? await Task.sleep(for: .seconds(Double.random(in: 2.5...5.5)))
+                        c.piscando = true
+                        try? await Task.sleep(for: .milliseconds(140))
+                        c.piscando = false
+                    }
+                }
+            VStack(alignment: .leading, spacing: 3) {
+                Text("CORUJA SBRLOGIC · V1").font(.system(size: 9.5, weight: .semibold)).tracking(0.8).foregroundStyle(.tertiary)
+                Text(c.titulo).font(.system(size: 15, weight: .bold))
+                Text(c.frase).font(.system(size: 12)).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+    }
+
+    private var autorizacao: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Label(c.pendente ? "Preciso da sua autorização pra aplicar" : "Falta uma autorização (é uma vez só)",
+                  systemImage: "key.fill")
+                .font(.system(size: 12, weight: .semibold))
+            Text("Mexer no sono do Mac exige senha de admin. Eu libero só o comando “pmset disablesleep” pro seu usuário. Dá pra remover depois no menu ⋯.")
+                .font(.system(size: 11)).foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            Button(c.autorizando ? "Esperando a senha…" : "Autorizar") { c.autorizar() }
+                .buttonStyle(.borderedProminent).controlSize(.small).disabled(c.autorizando)
+        }
+        .padding(10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(RoundedRectangle(cornerRadius: 10).fill(Color.orange.opacity(0.13)))
+    }
+
+    private func linha(_ m: Modo) -> some View {
+        let ativo = c.modo == m
+        return VStack(alignment: .leading, spacing: 6) {
+            Button {
+                if m == .processo {
+                    c.processos = Proc.pesados()
+                    c.escolhendo.toggle()
+                } else {
+                    c.escolhendo = false
+                    c.tocou(m)
+                }
+            } label: {
+                HStack(spacing: 10) {
+                    Image(systemName: m.icone)
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(ativo ? Color.accentColor : Color.secondary)
+                        .frame(width: 20)
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(m.titulo).font(.system(size: 13, weight: .medium))
+                        Text(c.detalhe(m)).font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(1)
+                    }
+                    Spacer(minLength: 0)
+                    if ativo { Image(systemName: "checkmark.circle.fill").foregroundStyle(Color.accentColor) }
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .background(RoundedRectangle(cornerRadius: 9)
+                    .fill(ativo ? Color.accentColor.opacity(0.15) : Color.primary.opacity(0.04)))
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            if m == .tempo, ativo { tempos }
+            if m == .processo, c.escolhendo { listaProcessos }
+        }
+    }
+
+    private var tempos: some View {
+        HStack(spacing: 6) {
+            ForEach([(30, "30 min"), (60, "1 h"), (120, "2 h"), (240, "4 h")], id: \.0) { minutos, rotulo in
+                Button(rotulo) { c.porTempo(TimeInterval(minutos * 60)) }
+            }
+        }
+        .buttonStyle(.bordered)
+        .controlSize(.small)
+        .padding(.leading, 40)
+    }
+
+    private var listaProcessos: some View {
+        VStack(alignment: .leading, spacing: 3) {
+            if c.processos.isEmpty {
+                Text("Nenhum processo seu rodando pesado agora.").font(.system(size: 11)).foregroundStyle(.secondary)
+            }
+            ForEach(c.processos) { p in
+                Button {
+                    c.vigiar(p)
+                    c.escolhendo = false
+                } label: {
+                    HStack {
+                        Text(p.nome).lineLimit(1)
+                        Spacer()
+                        Text("\(Int(p.cpu.rounded()))% CPU").foregroundStyle(.secondary).monospacedDigit()
+                    }
+                    .font(.system(size: 11))
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4)
+                    .background(RoundedRectangle(cornerRadius: 6).fill(Color.primary.opacity(0.05)))
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(.leading, 40)
+    }
+
+    private var situacao: some View {
+        let l = c.leitura
+        return HStack(spacing: 6) {
+            if let b = l.bateria {
+                chip(l.naTomada ? "Tomada · \(b)%" : "Bateria \(b)%",
+                     l.naTomada ? "powerplug.fill" : Coruja.iconeBateria(b), cor: corBateria(b))
+            }
+            chip(Coruja.textoCalor(l.calor), iconeCalor(l.calor), cor: corCalor(l.calor))
+            if l.monitorExterno { chip("Monitor", "display") }
+            if l.tampaFechada { chip("Tampa fechada", "laptopcomputer") }
+            if c.cafezinho { chip("Cafezinho", "cup.and.saucer.fill") }
+        }
+    }
+
+    /// Verde com a bateria cheia, passando por amarelo e laranja até o vermelho no limite em que a coruja deixa dormir.
+    private func corBateria(_ b: Int) -> Color {
+        let t = min(1, max(0, Double(b - c.bateriaMin) / Double(max(1, 100 - c.bateriaMin))))
+        return Color(hue: 0.33 * t, saturation: 0.8, brightness: 0.85)
+    }
+
+    private func corCalor(_ t: ProcessInfo.ThermalState) -> Color {
+        switch t {
+        case .nominal: .teal
+        case .fair: .yellow
+        case .serious: .orange
+        default: .red
+        }
+    }
+
+    private func iconeCalor(_ t: ProcessInfo.ThermalState) -> String {
+        switch t {
+        case .nominal: "thermometer.low"
+        case .fair: "thermometer.medium"
+        default: "thermometer.high"
+        }
+    }
+
+    private func chip(_ texto: String, _ icone: String, cor: Color? = nil) -> some View {
+        Label {
+            Text(texto)
+        } icon: {
+            Image(systemName: icone).foregroundStyle(cor ?? Color.secondary)
+        }
+        .font(.system(size: 10.5, weight: .medium))
+        .lineLimit(1)
+        .padding(.horizontal, 7)
+        .padding(.vertical, 3)
+        .background(Capsule().fill((cor ?? Color.primary).opacity(cor == nil ? 0.07 : 0.18)))
+    }
+
+    private var opcoes: some View {
+        VStack(alignment: .leading, spacing: 7) {
+            opcao("Travar a tela ao fechar acordado", "lock.fill", $c.travarAoFechar)
+            opcao("Piar ao fechar acordado (hu-hu)", "speaker.wave.2.fill", $c.piar)
+            opcao("Cafezinho: a tela não apaga sozinha", "cup.and.saucer.fill", $c.cafezinho)
+            opcao("Dormir se o Mac esquentar demais", "flame.fill", $c.guardaCalor)
+            HStack {
+                rotulo("Dormir se a bateria chegar a \(c.bateriaMin)%", "battery.25percent")
+                Spacer()
+                Stepper("", value: $c.bateriaMin, in: 5...50, step: 5).labelsHidden()
+            }
+        }
+    }
+
+    private func rotulo(_ texto: String, _ icone: String) -> some View {
+        HStack(spacing: 8) {
+            Image(systemName: icone).foregroundStyle(.secondary).frame(width: 16)
+            Text(texto)
+        }
+        .font(.system(size: 12))
+    }
+
+    private func opcao(_ texto: String, _ icone: String, _ valor: Binding<Bool>) -> some View {
+        HStack {
+            rotulo(texto, icone)
+            Spacer()
+            Toggle("", isOn: valor).labelsHidden().toggleStyle(.switch).controlSize(.mini)
+        }
+    }
+
+    private var diario: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text("DIÁRIO DA TAMPA").font(.system(size: 10, weight: .semibold)).foregroundStyle(.secondary)
+            ForEach(c.diario.prefix(3)) { s in
+                HStack(spacing: 6) {
+                    Image(systemName: s.dormiu ? "moon.zzz.fill" : "eye.fill")
+                        .foregroundStyle(.secondary).frame(width: 14)
+                    Text(s.resumo).font(.system(size: 11)).lineLimit(1)
+                }
+            }
+        }
+    }
+
+    private var rodape: some View {
+        HStack(spacing: 8) {
+            Button { c.dormirJa() } label: { Label("Dormir agora", systemImage: "moon.fill") }
+            Button { c.apagarTela() } label: { Label("Apagar tela", systemImage: "display") }
+            Spacer()
+            Menu {
+                Toggle("Abrir no login", isOn: Binding(get: { c.abreNoLogin }, set: { c.abreNoLogin = $0 }))
+                if c.autorizado { Button("Remover autorização do sistema") { c.desautorizar() } }
+                Divider()
+                Button(c.autorizado ? "Sair (o Mac volta a dormir ao fechar)" : "Sair") { NSApp.terminate(nil) }
+            } label: {
+                Image(systemName: "ellipsis.circle")
+            }
+            .menuStyle(.borderlessButton)
+            .menuIndicator(.hidden)
+            .fixedSize()
+        }
+        .controlSize(.small)
+    }
+}
+
+// MARK: - Desenho (ícone da barra, coruja do painel e ícone do app saem do mesmo traço)
+
+extension NSColor {
+    convenience init(hex: UInt32) {
+        self.init(srgbRed: CGFloat(hex >> 16 & 0xFF) / 255, green: CGFloat(hex >> 8 & 0xFF) / 255,
+                  blue: CGFloat(hex & 0xFF) / 255, alpha: 1)
+    }
+}
+
+enum Desenho {
+    /// Ponto no quadro 100×100 da coruja (y pra cima) dentro de r.
+    private static func p(_ r: NSRect, _ x: CGFloat, _ y: CGFloat) -> NSPoint {
+        NSPoint(x: r.minX + x * r.width / 100, y: r.minY + y * r.height / 100)
+    }
+
+    private static func circulo(_ r: NSRect, _ x: CGFloat, _ y: CGFloat, _ raio: CGFloat) -> NSBezierPath {
+        let k = r.width / 100
+        return NSBezierPath(ovalIn: NSRect(x: r.minX + (x - raio) * k, y: r.minY + (y - raio) * k,
+                                           width: 2 * raio * k, height: 2 * raio * k))
+    }
+
+    private static func silhueta(_ r: NSRect) -> NSBezierPath {
+        let b = NSBezierPath()
+        b.move(to: p(r, 50, 4))
+        b.curve(to: p(r, 10, 42), controlPoint1: p(r, 24, 4), controlPoint2: p(r, 10, 20))
+        b.line(to: p(r, 12, 68))
+        b.line(to: p(r, 19, 96))
+        b.line(to: p(r, 37, 80))
+        b.curve(to: p(r, 63, 80), controlPoint1: p(r, 45, 83), controlPoint2: p(r, 55, 83))
+        b.line(to: p(r, 81, 96))
+        b.line(to: p(r, 88, 68))
+        b.line(to: p(r, 90, 42))
+        b.curve(to: p(r, 50, 4), controlPoint1: p(r, 90, 20), controlPoint2: p(r, 76, 4))
+        b.close()
+        return b
+    }
+
+    private static func olhoFechado(_ r: NSRect, _ x: CGFloat, espessura: CGFloat) -> NSBezierPath {
+        let b = NSBezierPath()
+        b.move(to: p(r, x - 11, 54))
+        b.curve(to: p(r, x + 11, 54), controlPoint1: p(r, x - 5, 45), controlPoint2: p(r, x + 5, 45))
+        b.lineWidth = espessura * r.width / 100
+        b.lineCapStyle = .round
+        return b
+    }
+
+    private static func bico(_ r: NSRect) -> NSBezierPath {
+        let b = NSBezierPath()
+        b.move(to: p(r, 44, 41))
+        b.line(to: p(r, 56, 41))
+        b.line(to: p(r, 50, 29))
+        b.close()
+        return b
+    }
+
+    private static func fonteSBR(_ tamanho: CGFloat) -> NSFont {
+        let base = NSFont.systemFont(ofSize: tamanho, weight: .heavy)
+        guard let arredondada = base.fontDescriptor.withDesign(.rounded) else { return base }
+        return NSFont(descriptor: arredondada, size: tamanho) ?? base
+    }
+
+    /// "SBR" pequeno no peito da coruja, logo abaixo da cara (tamanho e base no quadro 100×100).
+    private static func sbrNoPeito(_ r: NSRect, tamanho: CGFloat, base: CGFloat, cor: NSColor) {
+        let k = r.width / 100
+        let fonte = fonteSBR(tamanho * k)
+        let sbr = NSAttributedString(string: "SBR", attributes: [.font: fonte, .foregroundColor: cor, .kern: tamanho * k * 0.04])
+        sbr.draw(at: NSPoint(x: r.midX - sbr.size().width / 2, y: r.minY + base * k + fonte.descender))
+    }
+
+    /// Glifo da barra de menu, com "SBR" vazado no peito. Olho aberto = fechar a tampa não põe o Mac pra dormir.
+    static func barra(acordada: Bool) -> NSImage {
+        let img = NSImage(size: NSSize(width: 18, height: 18), flipped: false) { r in
+            guard let ctx = NSGraphicsContext.current else { return false }
+            NSColor.black.set()
+            silhueta(r).fill()
+            ctx.compositingOperation = .destinationOut
+            if acordada {
+                circulo(r, 33, 53, 14).fill()
+                circulo(r, 67, 53, 14).fill()
+                ctx.compositingOperation = .sourceOver
+                circulo(r, 33, 52, 6.5).fill()
+                circulo(r, 67, 52, 6.5).fill()
+                ctx.compositingOperation = .destinationOut
+            } else {
+                olhoFechado(r, 33, espessura: 7).stroke()
+                olhoFechado(r, 67, espessura: 7).stroke()
+            }
+            bico(r).fill()
+            sbrNoPeito(r, tamanho: 17, base: 11, cor: .black)
+            ctx.compositingOperation = .sourceOver
+            return true
+        }
+        img.isTemplate = true
+        return img
+    }
+
+    /// A coruja colorida (painel e ícone do app).
+    static func colorida(_ r: NSRect, olhosAbertos: Bool) {
+        NSGradient(starting: NSColor(hex: 0xA77246), ending: NSColor(hex: 0x5B3820))?.draw(in: silhueta(r), angle: -90)
+        sbrNoPeito(r, tamanho: 12, base: 13, cor: NSColor(hex: 0xF1D9B5))
+        NSColor(hex: 0xF1D9B5).setFill() // máscara clara em volta dos olhos
+        circulo(r, 33, 53, 19).fill()
+        circulo(r, 67, 53, 19).fill()
+        if olhosAbertos {
+            NSColor(hex: 0xFFC233).setFill()
+            circulo(r, 33, 53, 13).fill()
+            circulo(r, 67, 53, 13).fill()
+            NSColor(hex: 0x1F1308).setFill()
+            circulo(r, 34, 52, 7).fill()
+            circulo(r, 66, 52, 7).fill()
+            NSColor.white.setFill()
+            circulo(r, 31.5, 55, 2.4).fill()
+            circulo(r, 63.5, 55, 2.4).fill()
+        } else {
+            NSColor(hex: 0x4A2E19).setStroke()
+            olhoFechado(r, 33, espessura: 4.5).stroke()
+            olhoFechado(r, 67, espessura: 4.5).stroke()
+        }
+        NSColor(hex: 0xF08A24).setFill()
+        bico(r).fill()
+    }
+
+    static func cabecalho(olhosAbertos: Bool) -> NSImage {
+        NSImage(size: NSSize(width: 46, height: 46), flipped: false) { r in
+            colorida(r, olhosAbertos: olhosAbertos)
+            return true
+        }
+    }
+
+    /// Ícone do app: céu de noite, lua, galho e a coruja de olho aberto.
+    static func icone(lado: Int) -> Data? {
+        guard let rep = bitmap(lado) else { return nil }
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: rep)
+        let s = CGFloat(lado)
+        let corpo = NSRect(x: s * 0.098, y: s * 0.098, width: s * 0.804, height: s * 0.804)
+        let fundo = NSBezierPath(roundedRect: corpo, xRadius: s * 0.18, yRadius: s * 0.18)
+        NSGradient(starting: NSColor(hex: 0x3A3585), ending: NSColor(hex: 0x0D0F2E))?.draw(in: fundo, angle: -90)
+        fundo.addClip()
+        NSColor.white.withAlphaComponent(0.85).setFill() // estrelas
+        for (x, y, raio) in [(0.22, 0.80, 0.010), (0.34, 0.86, 0.006), (0.50, 0.82, 0.007), (0.16, 0.62, 0.005), (0.86, 0.50, 0.006)] {
+            NSBezierPath(ovalIn: NSRect(x: s * (x - raio), y: s * (y - raio), width: s * raio * 2, height: s * raio * 2)).fill()
+        }
+        let lua = NSRect(x: s * 0.66, y: s * 0.70, width: s * 0.15, height: s * 0.15) // lua crescente
+        NSGraphicsContext.saveGraphicsState()
+        let recorte = NSBezierPath(rect: corpo)
+        recorte.appendOval(in: lua.offsetBy(dx: s * 0.05, dy: s * 0.035))
+        recorte.windingRule = .evenOdd
+        recorte.addClip()
+        NSColor(hex: 0xFFE7A3).setFill()
+        NSBezierPath(ovalIn: lua).fill()
+        NSGraphicsContext.restoreGraphicsState()
+        let galho = NSBezierPath() // galho onde ela pousa
+        galho.move(to: NSPoint(x: s * 0.08, y: s * 0.17))
+        galho.curve(to: NSPoint(x: s * 0.92, y: s * 0.20),
+                    controlPoint1: NSPoint(x: s * 0.35, y: s * 0.12), controlPoint2: NSPoint(x: s * 0.65, y: s * 0.24))
+        galho.lineWidth = s * 0.035
+        galho.lineCapStyle = .round
+        NSColor(hex: 0x4A3020).setStroke()
+        galho.stroke()
+        colorida(NSRect(x: s * 0.21, y: s * 0.155, width: s * 0.58, height: s * 0.58), olhosAbertos: true)
+        NSColor(hex: 0xF08A24).setFill() // pezinhos
+        for x in [0.43, 0.53] {
+            NSBezierPath(roundedRect: NSRect(x: s * x, y: s * 0.158, width: s * 0.04, height: s * 0.022),
+                         xRadius: s * 0.01, yRadius: s * 0.01).fill()
+        }
+        NSGraphicsContext.restoreGraphicsState()
+        return rep.representation(using: .png, properties: [:])
+    }
+
+    /// Gera o Coruja.iconset (o build.sh vira .icns) e prévias pra conferir o traço.
+    static func exportar(para pasta: String) {
+        let conjunto = "\(pasta)/Coruja.iconset"
+        try? FileManager.default.createDirectory(atPath: conjunto, withIntermediateDirectories: true)
+        for base in [16, 32, 128, 256, 512] {
+            for escala in [1, 2] {
+                let nome = escala == 1 ? "icon_\(base)x\(base).png" : "icon_\(base)x\(base)@2x.png"
+                try? icone(lado: base * escala)?.write(to: URL(fileURLWithPath: "\(conjunto)/\(nome)"))
+            }
+        }
+        for (nome, img) in [("barra-acordada", barra(acordada: true)), ("barra-dormindo", barra(acordada: false)),
+                            ("cabecalho", cabecalho(olhosAbertos: true))] {
+            guard let rep = bitmap(Int(img.size.width * 8), Int(img.size.height * 8)) else { continue }
+            NSGraphicsContext.saveGraphicsState()
+            NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: rep)
+            let r = NSRect(x: 0, y: 0, width: rep.pixelsWide, height: rep.pixelsHigh)
+            NSColor.white.setFill()
+            r.fill()
+            img.draw(in: r)
+            NSGraphicsContext.restoreGraphicsState()
+            try? rep.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: "\(pasta)/\(nome).png"))
+        }
+    }
+
+    private static func bitmap(_ largura: Int, _ altura: Int? = nil) -> NSBitmapImageRep? {
+        NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: largura, pixelsHigh: altura ?? largura, bitsPerSample: 8, samplesPerPixel: 4,
+                         hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0)
+    }
+}
+
+// MARK: - Teste e prévia (rodam pela linha de comando, não mexem no sono)
+
+enum Teste {
+    @MainActor static func rodar() -> Int32 {
+        var falhas: Int32 = 0
+        func confere(_ ok: Bool, _ nome: String) {
+            print(ok ? "  ok      " : "  FALHOU  ", nome)
+            if !ok { falhas += 1 }
+        }
+        let agora = Date()
+        func d(_ m: Modo, tomada: Bool = false, bateria: Int? = 80, calor: ProcessInfo.ThermalState = .nominal,
+               prazo: Date? = nil, vivo: Bool = true) -> (acordado: Bool, trava: String?) {
+            Coruja.decidir(modo: m, naTomada: tomada, bateria: bateria, bateriaMin: 15, calor: calor,
+                           guardaCalor: true, agora: agora, prazo: prazo, alvoVivo: vivo)
+        }
+
+        print("Decisão")
+        confere(!d(.dormir, tomada: true).acordado, "dormir nunca segura o Mac")
+        confere(d(.acordado).acordado, "acordado na bateria com 80%")
+        confere(!d(.acordado, bateria: 15).acordado && d(.acordado, bateria: 15).trava != nil,
+                "bateria no limite derruba o modo acordado")
+        confere(d(.acordado, tomada: true, bateria: 5).acordado, "na tomada, bateria baixa não importa")
+        confere(d(.acordado, bateria: nil).acordado, "Mac sem bateria não trava")
+        confere(!d(.tomada).acordado, "só na tomada: na bateria dorme")
+        confere(d(.tomada, tomada: true).acordado, "só na tomada: no carregador segura")
+        confere(!d(.acordado, calor: .serious).acordado, "calor sério derruba")
+        confere(d(.acordado, calor: .fair).acordado, "morno tá de boa")
+        confere(d(.tempo, prazo: agora + 60).acordado, "tempo no prazo segura")
+        confere(!d(.tempo, prazo: agora - 1).acordado, "tempo vencido solta")
+        confere(!d(.tempo).acordado, "tempo sem prazo solta")
+        confere(!d(.processo, vivo: false).acordado, "processo terminou, solta")
+
+        print("Processos")
+        confere(Proc.nomeAmigavel("/x/.venv/bin/python3.12 /x/.venv/bin/dbt run --select y") == "dbt run",
+                "python + dbt vira “dbt run”")
+        confere(Proc.nomeAmigavel("/opt/homebrew/bin/ffmpeg -i a.mov b.mp4") == "ffmpeg", "binário direto vira o nome dele")
+        confere(Proc.vivo(getpid()) && !Proc.vivo(99_999_999), "sabe se um pid está vivo")
+
+        print("Som")
+        let wav = Som.wav()
+        confere(NSSound(data: wav) != nil, "piado vira um WAV que o macOS toca (\(wav.count / 1024) KB)")
+        if let i = CommandLine.arguments.firstIndex(of: "--teste"), i + 1 < CommandLine.arguments.count {
+            try? wav.write(to: URL(fileURLWithPath: CommandLine.arguments[i + 1]))
+        }
+
+        print("Este Mac agora")
+        let l = Sensor.ler()
+        let pmset = Shell.rodar("/usr/bin/pmset", ["-g"]).saida
+            .range(of: #"SleepDisabled\s+1"#, options: .regularExpression) != nil
+        print("  tampa: \(l.tampaExiste ? (l.tampaFechada ? "fechada" : "aberta") : "não tem")")
+        print("  sono desligado (SleepDisabled): \(l.sonoDesligado)   pmset -g diz: \(pmset)")
+        print("  energia: \(l.naTomada ? "tomada" : "bateria") \(l.bateria.map { "\($0)%" } ?? "")   calor: \(Coruja.textoCalor(l.calor))   monitor externo: \(l.monitorExterno)")
+        print("  trava de tela disponível: \(Tela.travaDisponivel)   autorização instalada: \(Permissao.instalada)")
+        confere(l.sonoDesligado == pmset, "IORegistry bate com o pmset -g")
+        print(falhas == 0 ? "Tudo certo." : "\(falhas) falha(s).")
+        return falhas
+    }
+}
+
+enum Previa {
+    /// Renderiza o painel em PNG (claro e escuro) sem precisar abrir o app.
+    @MainActor static func salvar(em pasta: String) {
+        _ = NSApplication.shared
+        for (nome, aparencia) in [("claro", NSAppearance.Name.aqua), ("escuro", NSAppearance.Name.darkAqua)] {
+            let v = NSHostingView(rootView: Painel(c: Coruja.shared).background(Color(nsColor: .windowBackgroundColor)))
+            v.appearance = NSAppearance(named: aparencia)
+            v.frame = NSRect(origin: .zero, size: v.fittingSize)
+            let janela = NSWindow(contentRect: v.frame, styleMask: .borderless, backing: .buffered, defer: false)
+            janela.contentView = v
+            v.layoutSubtreeIfNeeded()
+            v.display()
+            guard let rep = v.bitmapImageRepForCachingDisplay(in: v.bounds) else { continue }
+            v.cacheDisplay(in: v.bounds, to: rep)
+            try? rep.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: "\(pasta)/painel-\(nome).png"))
+        }
+    }
+}
