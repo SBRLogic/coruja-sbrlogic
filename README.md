@@ -146,17 +146,18 @@ Com monitor externo e carregador ligados, o próprio macOS já mantém o Mac lig
 </details>
 
 <details>
-<summary><b>Como fazer a coruja abrir sempre que eu ligar o Mac?</b></summary>
+<summary><b>Ela abre sozinha quando eu ligo o Mac?</b></summary>
 
-Clique na coruja > **⋯ > Abrir no login**. No macOS 12, adicione em **Preferências do Sistema > Usuários e Grupos > Itens de Início**.
+Abre. Na primeira vez que você abre a coruja, ela já se coloca pra abrir junto com o Mac, e o macOS mostra um aviso de item de início adicionado. É de propósito: as proteções de bateria e calor só funcionam com ela aberta. Pra desligar: clique na coruja > **Ajustes > Abrir junto com o Mac**.
 </details>
 
 <details>
 <summary><b>Como desinstalar?</b></summary>
 
 1. Clique na coruja > **⋯ > Remover autorização do sistema**.
-2. **⋯ > Sair**.
-3. Arraste a Coruja SBRLogic da pasta Aplicativos pro Lixo.
+2. Em **Ajustes**, desligue **Abrir junto com o Mac**.
+3. **⋯ > Sair**.
+4. Arraste a Coruja SBRLogic da pasta Aplicativos pro Lixo.
 </details>
 
 <details>

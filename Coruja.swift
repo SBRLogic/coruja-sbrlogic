@@ -70,6 +70,8 @@ final class Delegado: NSObject, NSApplicationDelegate {
             DispatchQueue.main.async { principal { self?.atualizar() } }
         }
 
+        Coruja.shared.ligarLoginNaPrimeiraVez()
+
         // Procura versão nova 10 s depois de abrir e depois uma vez por dia.
         DispatchQueue.main.asyncAfter(deadline: .now() + 10) { principal { Coruja.shared.procurarAtualizacao(manual: false) } }
         Timer.scheduledTimer(withTimeInterval: 86_400, repeats: true) { _ in
@@ -507,17 +509,21 @@ final class Coruja: ObservableObject {
         }
     }
 
-    @available(macOS 13.0, *) // no macOS 12 adiciona em Ajustes > Usuários e Grupos > Itens de Login
+    /// Abrir junto com o Mac. Vem ligado: as proteções de bateria e calor só funcionam com a coruja aberta.
     var abreNoLogin: Bool {
-        get { SMAppService.mainApp.status == .enabled }
+        get { Login.ligado }
         set {
-            do {
-                if newValue { try SMAppService.mainApp.register() } else { try SMAppService.mainApp.unregister() }
-            } catch {
-                erro = "Não consegui mexer no login: \(error.localizedDescription)"
-            }
+            ud.set(true, forKey: "loginDecidido")
+            do { try Login.definir(newValue) } catch { erro = "Não consegui mexer no abrir junto com o Mac: \(error.localizedDescription)" }
             objectWillChange.send()
         }
+    }
+
+    /// Na primeira vez que abre, já se coloca pra abrir junto com o Mac (o macOS avisa). Desligou em Ajustes, fica desligado.
+    func ligarLoginNaPrimeiraVez() {
+        guard !ud.bool(forKey: "loginDecidido") else { return }
+        ud.set(true, forKey: "loginDecidido")
+        if !Login.ligado { try? Login.definir(true) }
     }
 
     func procurarAtualizacao(manual: Bool) {
@@ -1259,6 +1265,33 @@ enum Som {
     }
 }
 
+/// Abrir junto com o Mac: SMAppService do macOS 13 em diante; no 12, um LaunchAgent que abre o app pelo identificador.
+enum Login {
+    private static var agente: URL {
+        FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/LaunchAgents/local.coruja.app.plist")
+    }
+
+    static var ligado: Bool {
+        if #available(macOS 13.0, *) { return SMAppService.mainApp.status == .enabled }
+        return FileManager.default.fileExists(atPath: agente.path)
+    }
+
+    static func definir(_ ligar: Bool) throws {
+        if #available(macOS 13.0, *) {
+            if ligar { try SMAppService.mainApp.register() } else { try SMAppService.mainApp.unregister() }
+            return
+        }
+        if ligar {
+            try FileManager.default.createDirectory(at: agente.deletingLastPathComponent(), withIntermediateDirectories: true)
+            let plist: NSDictionary = ["Label": "local.coruja.app", "RunAtLoad": true,
+                                       "ProgramArguments": ["/usr/bin/open", "-b", Bundle.main.bundleIdentifier ?? "local.coruja.app"]]
+            try plist.write(to: agente)
+        } else if FileManager.default.fileExists(atPath: agente.path) {
+            try FileManager.default.removeItem(at: agente)
+        }
+    }
+}
+
 /// Atualização automática: confere o coruja.json da release mais nova no GitHub, baixa o .zip,
 /// confere a assinatura Ed25519 e troca o app no lugar. Só instala o que foi assinado com a chave
 /// privada de quem publica, que fica no Keychain desse Mac (nunca no repositório).
@@ -1745,6 +1778,7 @@ struct Painel: View {
             VStack(alignment: .leading, spacing: 7) {
                 opcao("Travar a tela ao fechar acordado", "lock.fill", $c.travarAoFechar)
                 opcao("Piar ao fechar acordado (hu-hu)", "speaker.wave.2.fill", $c.piar)
+                opcao("Abrir junto com o Mac", "power", Binding(get: { c.abreNoLogin }, set: { c.abreNoLogin = $0 }))
                 opcao("Avisar o que pode viciar a bateria", "bell.badge.fill", $c.avisosBateria)
                 opcao("Dormir se o Mac esquentar demais", "flame.fill", $c.guardaCalor)
                 HStack {
@@ -1806,9 +1840,6 @@ struct Painel: View {
             Spacer()
             Menu {
                 Button("Apagar a tela") { c.apagarTela() }
-                if #available(macOS 13.0, *) {
-                    Toggle("Abrir no login", isOn: Binding(get: { c.abreNoLogin }, set: { c.abreNoLogin = $0 }))
-                }
                 Button("Procurar atualização") { c.procurarAtualizacao(manual: true) }
                 if c.autorizado { Button("Remover autorização do sistema") { c.desautorizar() } }
                 Divider()
@@ -2068,7 +2099,7 @@ enum Teste {
             "thermometer.low", "thermometer.medium", "thermometer.high", "display", "cup.and.saucer.fill",
             "lock.fill", "speaker.wave.2.fill", "flame.fill", "key.fill", "checkmark.circle.fill", "moon.fill", "ellipsis.circle",
             "cpu", "memorychip", "internaldrive", "network", "cup.and.saucer", "bell.badge.fill", "battery.100",
-            "arrow.triangle.2.circlepath", "exclamationmark.triangle.fill", "leaf.fill", "eject.fill",
+            "arrow.triangle.2.circlepath", "exclamationmark.triangle.fill", "leaf.fill", "eject.fill", "power",
         ]
         let faltando = simbolos.filter { NSImage(systemSymbolName: $0, accessibilityDescription: nil) == nil }
         confere(faltando.isEmpty, "todos os ícones existem neste macOS" + (faltando.isEmpty ? "" : ", faltam: \(faltando)"))
@@ -2133,7 +2164,7 @@ enum Teste {
         print("  tampa: \(l.tampaExiste ? (l.tampaFechada ? "fechada" : "aberta") : "não tem")")
         print("  sono desligado (SleepDisabled): \(l.sonoDesligado)   pmset -g diz: \(pmset)")
         print("  energia: \(l.naTomada ? "tomada" : "bateria") \(l.bateria.map { "\($0)%" } ?? "")   calor: \(Coruja.textoCalor(l.calor))   monitor externo: \(l.monitorExterno)")
-        print("  trava de tela disponível: \(Tela.travaDisponivel)   autorização instalada: \(Permissao.instalada)")
+        print("  trava de tela disponível: \(Tela.travaDisponivel)   autorização instalada: \(Permissao.instalada)   abre junto com o Mac: \(Login.ligado)")
         confere(l.sonoDesligado == pmset, "IORegistry bate com o pmset -g")
         _ = Monitor.ler()
         Thread.sleep(forTimeInterval: 1)
