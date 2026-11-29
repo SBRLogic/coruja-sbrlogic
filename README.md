@@ -65,6 +65,13 @@ Clique na coruja pra abrir o painel:
 - **Tela travada:** quando você fecha a tampa com o Mac ligado, a tela é travada. Ninguém abre e usa.
 - **Fechou a Coruja, voltou ao normal:** sair do app devolve o comportamento padrão do Mac.
 
+### Energia
+
+- **Modo Pouca Energia** num clique: Nunca, Na bateria, Abaixo de 20% ou Sempre. "Abaixo de 20%" é da coruja: liga sozinho quando a bateria cai de 20% e desliga quando você volta pra tomada.
+- **Quanto falta:** o chip da bateria mostra quanto ela ainda dura ("4h22") ou quanto falta pra encher.
+- **Carregador:** a potência do carregador ligado, e um aviso se ele não der conta (na tomada, mas com a bateria descendo).
+- **Quem está gastando bateria:** os apps que mais puxam energia agora, a mesma medida da aba Energia do Monitor de Atividade.
+
 ### Saúde da bateria
 
 A coruja mostra quanto a bateria ainda guarda do que guardava nova (o mesmo número de "Capacidade Máxima" dos Ajustes do Sistema), quantos ciclos de carga ela já fez e a temperatura dela.
@@ -82,6 +89,7 @@ O aviso aparece no painel e vira notificação, no máximo uma a cada 6 horas de
 - **"Hu-hu":** um piado quando você fecha a tampa e o Mac fica ligado. Assim você tem certeza sem precisar abrir.
 - **Cafezinho** (o botão da xícara, no rodapé do painel): impede a tela de apagar sozinha. Bom pra apresentação e pra ler sem mexer no mouse.
 - **Máquina agora:** um Monitor de Atividade de bolso, com CPU, memória, disco, rede e temperatura.
+- **Travar e ejetar:** no rodapé do painel, um botão trava a tela na hora e outro ejeta todos os discos externos (pendrive, HD) pra você poder tirar o cabo.
 - **Diário da tampa:** quanto tempo ela ficou fechada, quanto de bateria foi e se o Mac dormiu.
 - **Atualiza sozinha:** quando sai uma versão nova, a coruja baixa, troca e reabre. Você não precisa fazer nada.
 
@@ -110,7 +118,13 @@ Nos MacBooks com o "entalhe" da câmera no meio da tela, quando há muitos ícon
 <details>
 <summary><b>Por que ela pede a minha senha? É seguro?</b></summary>
 
-O macOS só deixa mudar o que acontece ao fechar a tampa com permissão de administrador. A coruja cria uma regra que libera, pro seu usuário, só os dois comandos que ela usa: `pmset -a disablesleep 0` e `pmset -a disablesleep 1`. Nada além disso. Dá pra remover quando quiser em **⋯ > Remover autorização do sistema**. E o código está todo aqui, aberto, pra qualquer um conferir.
+O macOS só deixa mudar o que acontece ao fechar a tampa com permissão de administrador. A coruja cria uma regra que libera, pro seu usuário, só os comandos do `pmset` que ela usa: os de sono da tampa (`disablesleep`) e os de Modo Pouca Energia (`lowpowermode`). Nada além disso. Dá pra remover quando quiser em **⋯ > Remover autorização do sistema**. E o código está todo aqui, aberto, pra qualquer um conferir.
+</details>
+
+<details>
+<summary><b>Atualizei e ela pediu a senha de novo. É normal?</b></summary>
+
+É, e só uma vez. Desde a versão 1.5 a coruja também mexe no Modo Pouca Energia, e a autorização antiga só cobria o sono da tampa. Ela pede a senha na primeira vez que você escolher uma opção de Modo Pouca Energia.
 </details>
 
 <details>
@@ -169,7 +183,8 @@ A Coruja é um arquivo Swift só ([Coruja.swift](Coruja.swift)), sem bibliotecas
 Por dentro:
 
 - **Tampa:** lida do kernel (`AppleClamshellState` no IORegistry), com aviso na hora em que abre ou fecha.
-- **Manter ligado de tampa fechada:** `pmset disablesleep`, liberado em `/etc/sudoers.d/coruja` só pra esses dois comandos. O `caffeinate` não serve, porque não segura tampa fechada.
+- **Manter ligado de tampa fechada:** `pmset disablesleep`, liberado em `/etc/sudoers.d/coruja`. O `caffeinate` não serve, porque não segura tampa fechada. A mesma regra libera o `pmset lowpowermode` do Modo Pouca Energia, e só esses argumentos exatos.
+- **Quem gasta bateria:** a coluna POWER do `top`, somando os ajudantes de cada app no app dono.
 - **Bateria, temperatura e máquina:** IOPowerSources, estado térmico do macOS, sensores de temperatura do Apple Silicon e contadores do sistema (CPU, memória, disco e rede).
 - **Atualizações:** cada versão publicada tem um `coruja.json` e um `.zip` assinado com Ed25519. O app só instala o que confere com a chave pública embutida no código. A chave privada fica só com a SBRLogic, então ninguém publica uma versão falsa.
 

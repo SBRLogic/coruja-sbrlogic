@@ -17,7 +17,7 @@ COMO INSTALAR
 3. A coruja aparece na barra de menu. Clique nela pra abrir o painel.
 
 4. Na primeira vez que você trocar de modo, ela pede a senha de administrador.
-   Isso libera só o comando "pmset disablesleep" pro seu usuário, nada além disso.
+   Isso libera só os comandos do pmset de sono e de Modo Pouca Energia, nada além.
    Dá pra remover depois no menu (...) do painel.
 
 O QUE APARECE NO PAINEL

@@ -59,6 +59,7 @@ final class Delegado: NSObject, NSApplicationDelegate {
         if #available(macOS 13.0, *) { painel.sizingOptions = .preferredContentSize }
         popover.contentViewController = painel
         popover.behavior = .transient
+        popover.delegate = self
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         item.button?.target = self
         item.button?.action = #selector(alternar)
@@ -107,7 +108,12 @@ final class Delegado: NSObject, NSApplicationDelegate {
         NSApp.activate(ignoringOtherApps: true) // sem isso o popover não fecha ao clicar fora
         popover.show(relativeTo: botao.bounds, of: botao, preferredEdge: .minY)
         popover.contentViewController?.view.window?.makeKey()
+        Coruja.shared.painelAberto = true
     }
+}
+
+extension Delegado: NSPopoverDelegate {
+    func popoverDidClose(_ notification: Notification) { Coruja.shared.painelAberto = false }
 }
 
 // MARK: - Modos
@@ -147,6 +153,46 @@ enum Modo: String, CaseIterable, Identifiable {
     }
 }
 
+/// Modo Pouca Energia do macOS. "Abaixo de 20%" é da coruja: liga quando a bateria cai de 20% e desliga na tomada.
+enum PoucaEnergia: String, CaseIterable, Identifiable {
+    case nunca, naBateria, abaixo20, sempre
+    var id: String { rawValue }
+
+    var titulo: String {
+        switch self {
+        case .nunca: "Nunca"
+        case .naBateria: "Na bateria"
+        case .abaixo20: "Abaixo de 20%"
+        case .sempre: "Sempre"
+        }
+    }
+
+    /// Os `pmset` de cada escolha (todos liberados na regra do sudoers).
+    var comandos: [[String]] {
+        switch self {
+        case .nunca, .abaixo20: [["-a", "lowpowermode", "0"]]
+        case .sempre: [["-a", "lowpowermode", "1"]]
+        case .naBateria: [["-b", "lowpowermode", "1"], ["-c", "lowpowermode", "0"]]
+        }
+    }
+
+    /// O que está configurado no sistema, lido do `pmset -g custom`.
+    static func doSistema(_ texto: String) -> PoucaEnergia {
+        var secao = "", bateria = 0, tomada = 0
+        for linha in texto.split(separator: "\n") {
+            if linha.hasPrefix("Battery Power") { secao = "b" } else if linha.hasPrefix("AC Power") { secao = "c" }
+            let p = linha.split(separator: " ", omittingEmptySubsequences: true)
+            guard p.count == 2, p[0] == "lowpowermode", let v = Int(p[1]) else { continue }
+            if secao == "b" { bateria = v } else if secao == "c" { tomada = v }
+        }
+        return switch (bateria, tomada) {
+        case (1, 1): .sempre
+        case (1, _): .naBateria
+        default: .nunca
+        }
+    }
+}
+
 // MARK: - O cérebro
 
 @MainActor
@@ -174,6 +220,11 @@ final class Coruja: ObservableObject {
     @Published var cafezinho = false { didSet { ud.set(cafezinho, forKey: "cafe"); cafe() } }
     @Published var avisosBateria = true { didSet { ud.set(avisosBateria, forKey: "avisosBateria") } }
     @Published private(set) var cuidados: [Cuidado] = []
+    @Published private(set) var poucaEnergia: PoucaEnergia = .nunca
+    @Published var gastoesAbertos = false { didSet { if gastoesAbertos { medirGastos() } } }
+    @Published private(set) var gastoes: [Gastao] = []
+    @Published private(set) var discos: [URL] = [] // discos externos e imagens montadas que dá pra ejetar
+    var painelAberto = false { didSet { if painelAberto, gastoesAbertos { medirGastos() } } }
 
     // Estado só da tela. Fica aqui porque no SDK novo @State virou macro, e a macro só vem com o Xcode.
     @Published var processos: [Proc] = []
@@ -189,6 +240,10 @@ final class Coruja: ObservableObject {
     private var cafeID: IOPMAssertionID = 0
     private var cheiaDesde: Date? // desde quando está em 100% na tomada
     private var avisadoEm: [String: Date] = [:]
+    private var lpmAuto = false // a coruja ligou o Modo Pouca Energia sozinha (abaixo de 20%)
+    private var lpmTentouEm = Date.distantPast
+    private var reaplicarPoucaEnergia = false
+    private var medindoGastos = false
     private var atividade: NSObjectProtocol?
 
     init() {
@@ -208,6 +263,10 @@ final class Coruja: ObservableObject {
         bateriaMin = ud.integer(forKey: "bateriaMin")
         cafezinho = ud.bool(forKey: "cafe") // o didSet já liga o cafezinho se estava ligado
         avisosBateria = ud.bool(forKey: "avisosBateria")
+        // Vale o que está no sistema (pode ter mudado nos Ajustes); "abaixo de 20%" só a coruja conhece.
+        let lpmDoSistema = PoucaEnergia.doSistema(Shell.rodar("/usr/bin/pmset", ["-g", "custom"]).saida)
+        poucaEnergia = ud.string(forKey: "poucaEnergia") == PoucaEnergia.abaixo20.rawValue && lpmDoSistema == .nunca
+            ? .abaixo20 : lpmDoSistema
         if let dados = ud.data(forKey: "diario"), let d = try? JSONDecoder().decode([Sessao].self, from: dados) {
             diario = d
         }
@@ -311,6 +370,107 @@ final class Coruja: ObservableObject {
 
     func apagarTela() { Shell.rodar("/usr/bin/pmset", ["displaysleepnow"]) }
 
+    func travarJa() { Tela.travar() }
+
+    // MARK: Modo Pouca Energia
+
+    func escolherPoucaEnergia(_ p: PoucaEnergia) {
+        poucaEnergia = p
+        ud.set(p.rawValue, forKey: "poucaEnergia")
+        lpmAuto = false
+        aplicarPoucaEnergia()
+    }
+
+    private func aplicarPoucaEnergia(podeRenovar: Bool = true) {
+        guard autorizado else {
+            reaplicarPoucaEnergia = true
+            autorizar()
+            return
+        }
+        for args in poucaEnergia.comandos where !pmsetAdmin(args).ok {
+            if podeRenovar { // autorização de antes da 1.5 só tinha os comandos de sono: renova uma vez
+                reaplicarPoucaEnergia = true
+                info = "Pra mexer no Modo Pouca Energia preciso renovar a autorização (senha de admin, uma vez)."
+                autorizar()
+            } else {
+                info = "Não consegui mexer no Modo Pouca Energia."
+            }
+            return
+        }
+        info = nil
+        leitura.poucaEnergia = ProcessInfo.processInfo.isLowPowerModeEnabled
+    }
+
+    /// "Abaixo de 20%": liga na bateria quando cai de 20% e desliga quando volta pra tomada.
+    /// Só desfaz o que a própria coruja ligou: se você mexeu pela Central de Controle, fica como você deixou.
+    private func cuidarDaPoucaEnergia() {
+        guard poucaEnergia == .abaixo20, autorizado, Date().timeIntervalSince(lpmTentouEm) > 60 else { return }
+        let quer = !leitura.naTomada && (leitura.bateria ?? 100) <= 20
+        if quer, !leitura.poucaEnergia, !lpmAuto {
+            lpmTentouEm = Date()
+            guard pmsetAdmin(["-a", "lowpowermode", "1"]).ok else { return }
+            lpmAuto = true
+            Aviso.mandar("Modo Pouca Energia ligado",
+                         "A bateria chegou a \(leitura.bateria ?? 20)%: liguei o Modo Pouca Energia pra ela durar mais.")
+        } else if !quer, lpmAuto {
+            lpmTentouEm = Date()
+            if pmsetAdmin(["-a", "lowpowermode", "0"]).ok { lpmAuto = false }
+        }
+    }
+
+    @discardableResult
+    private func pmsetAdmin(_ args: [String]) -> (ok: Bool, saida: String) {
+        Shell.rodar("/usr/bin/sudo", ["-n", "/usr/bin/pmset"] + args)
+    }
+
+    // MARK: Quem gasta bateria e discos
+
+    /// Só mede com o painel aberto e a lista expandida: o `top` leva uns segundos e não vale rodar à toa.
+    private func medirGastos() {
+        guard !medindoGastos else { return }
+        medindoGastos = true
+        DispatchQueue.global().async {
+            let g = Gastos.ler()
+            DispatchQueue.main.async {
+                principal {
+                    Coruja.shared.gastoes = g
+                    Coruja.shared.medindoGastos = false
+                }
+            }
+        }
+    }
+
+    private func lerDiscos() {
+        let chaves: [URLResourceKey] = [.volumeIsEjectableKey, .volumeIsRemovableKey, .volumeIsInternalKey, .volumeIsLocalKey]
+        let montados = FileManager.default.mountedVolumeURLs(includingResourceValuesForKeys: chaves, options: [.skipHiddenVolumes]) ?? []
+        let ejetaveis = montados.filter { u in
+            guard u.path != "/", let v = try? u.resourceValues(forKeys: Set(chaves)), v.volumeIsLocal == true else { return false }
+            return v.volumeIsEjectable == true || v.volumeIsRemovable == true || v.volumeIsInternal == false
+        }
+        if ejetaveis != discos { discos = ejetaveis }
+    }
+
+    func ejetarTudo() {
+        let alvos = discos
+        info = "Ejetando…"
+        DispatchQueue.global().async {
+            // dois volumes do mesmo HD saem juntos: conta como falha só o que continuou montado
+            let falhas = alvos.filter { d in
+                Shell.rodar("/usr/sbin/diskutil", ["eject", d.path])
+                return FileManager.default.fileExists(atPath: d.path)
+            }.map(\.lastPathComponent)
+            DispatchQueue.main.async {
+                principal {
+                    let c = Coruja.shared
+                    c.info = falhas.isEmpty
+                        ? "Pronto, pode tirar o cabo."
+                        : "Não consegui ejetar \(falhas.joined(separator: ", ")): algum app ainda está usando."
+                    c.lerDiscos()
+                }
+            }
+        }
+    }
+
     func autorizar() {
         guard !autorizando else { return }
         autorizando = true
@@ -324,6 +484,10 @@ final class Coruja: ObservableObject {
                     if !ok, !c.autorizado { c.erro = "Sem autorização eu só consigo olhar, não mexer." }
                     c.ultimaTentativa = nil
                     c.tick()
+                    if c.reaplicarPoucaEnergia { // tinha pedido pra mexer no Modo Pouca Energia antes de autorizar
+                        c.reaplicarPoucaEnergia = false
+                        if ok { c.aplicarPoucaEnergia(podeRenovar: false) }
+                    }
                 }
             }
         }
@@ -389,6 +553,9 @@ final class Coruja: ObservableObject {
         uso = Monitor.ler()
         autorizado = Permissao.instalada // percebe se alguém criou ou apagou o arquivo por fora
         cuidarDaBateria()
+        cuidarDaPoucaEnergia()
+        lerDiscos()
+        if painelAberto, gastoesAbertos { medirGastos() }
         if leitura.tampaFechada != ultimaTampa { tampaMudou(fechada: leitura.tampaFechada) }
         if let s = segurarAte, s > Date() { return } // acabou de mandar dormir: não atrapalha
 
@@ -442,7 +609,8 @@ final class Coruja: ObservableObject {
         if leitura.naTomada, (leitura.bateria ?? 0) >= 99 { cheiaDesde = cheiaDesde ?? agora } else { cheiaDesde = nil }
         let novos = Self.cuidados(nivel: leitura.bateria, naTomada: leitura.naTomada, carregando: uso.carregando,
                                   temp: uso.tempBateria, capacidade: uso.capacidadeBateria, ciclos: uso.ciclos,
-                                  ciclosProjeto: uso.ciclosProjeto, cheiaHa: cheiaDesde.map { agora.timeIntervalSince($0) } ?? 0)
+                                  ciclosProjeto: uso.ciclosProjeto, cheiaHa: cheiaDesde.map { agora.timeIntervalSince($0) } ?? 0,
+                                  amperagem: uso.amperagem, carregadorW: leitura.carregadorW)
         if avisosBateria { // notificação no máximo a cada 6 h por tipo, pra não virar chatice
             for c in novos where c.avisar && agora.timeIntervalSince(avisadoEm[c.id] ?? .distantPast) > 6 * 3600 {
                 avisadoEm[c.id] = agora
@@ -454,8 +622,12 @@ final class Coruja: ObservableObject {
 
     /// O que vicia bateria de lítio: calor, ficar sempre em 100% e chegar perto de zero. Função pura, testada no --teste.
     nonisolated static func cuidados(nivel: Int?, naTomada: Bool, carregando: Bool, temp: Double?, capacidade: Double?,
-                                     ciclos: Int?, ciclosProjeto: Int, cheiaHa: TimeInterval) -> [Cuidado] {
+                                     ciclos: Int?, ciclosProjeto: Int, cheiaHa: TimeInterval,
+                                     amperagem: Int? = nil, carregadorW: Int? = nil) -> [Cuidado] {
         var c: [Cuidado] = []
+        if naTomada, !carregando, let a = amperagem, a < -100 {
+            c.append(Cuidado(id: "carregador-fraco", texto: "Está na tomada, mas a bateria está descendo: o carregador\(carregadorW.map { " de \($0) W" } ?? "") não dá conta do que o Mac está fazendo. Use um mais forte ou feche o que estiver pesado.", avisar: true))
+        }
         if let t = temp, carregando, t >= 38 {
             c.append(Cuidado(id: "quente-carregando", texto: "Bateria a \(Int(t.rounded())) °C carregando. Calor é o que mais vicia bateria: deixe o Mac num lugar ventilado, longe de cama, colo ou sol.", avisar: true))
         } else if let t = temp, t >= 42 {
@@ -599,6 +771,10 @@ struct Leitura {
     var sonoDesligado = false
     var naTomada = true
     var bateria: Int?
+    var minutosRestantes: Int? // na bateria
+    var minutosParaEncher: Int? // carregando
+    var carregadorW: Int?
+    var poucaEnergia = false // Modo Pouca Energia ligado agora
     var calor: ProcessInfo.ThermalState = .nominal
     var monitorExterno = false
 }
@@ -616,7 +792,8 @@ enum Sensor {
         l.tampaExiste = tampa != nil
         l.tampaFechada = tampa ?? false
         l.sonoDesligado = prop("SleepDisabled") ?? false // o mesmo valor que o `pmset -g` mostra
-        (l.naTomada, l.bateria) = energia()
+        energia(&l)
+        l.poucaEnergia = ProcessInfo.processInfo.isLowPowerModeEnabled
         l.calor = ProcessInfo.processInfo.thermalState
         l.monitorExterno = NSScreen.screens.contains { tela in
             guard let n = tela.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber else { return false }
@@ -625,19 +802,24 @@ enum Sensor {
         return l
     }
 
-    static func energia() -> (Bool, Int?) {
-        guard let snap = IOPSCopyPowerSourcesInfo()?.takeRetainedValue() else { return (true, nil) }
-        let fonte = IOPSGetProvidingPowerSourceType(snap)?.takeUnretainedValue() as String?
-        var nivel: Int?
+    /// Tomada ou bateria, carga, tempo restante e potência do carregador.
+    static func energia(_ l: inout Leitura) {
+        guard let snap = IOPSCopyPowerSourcesInfo()?.takeRetainedValue() else { return }
+        l.naTomada = (IOPSGetProvidingPowerSourceType(snap)?.takeUnretainedValue() as String?) != kIOPMBatteryPowerKey
         let lista = (IOPSCopyPowerSourcesList(snap)?.takeRetainedValue() as? [AnyObject]) ?? []
         for ps in lista {
             guard let d = IOPSGetPowerSourceDescription(snap, ps)?.takeUnretainedValue() as? [String: Any],
                   d[kIOPSTypeKey] as? String == kIOPSInternalBatteryType,
                   let atual = d[kIOPSCurrentCapacityKey] as? Int,
                   let maximo = d[kIOPSMaxCapacityKey] as? Int, maximo > 0 else { continue }
-            nivel = atual * 100 / maximo
+            l.bateria = atual * 100 / maximo
+            // -1 quer dizer que o macOS ainda está calculando
+            l.minutosRestantes = (d[kIOPSTimeToEmptyKey] as? Int).flatMap { $0 > 0 ? $0 : nil }
+            l.minutosParaEncher = (d[kIOPSTimeToFullChargeKey] as? Int).flatMap { $0 > 0 ? $0 : nil }
         }
-        return (fonte != kIOPMBatteryPowerKey, nivel)
+        if l.naTomada, let a = IOPSCopyExternalPowerAdapterDetails()?.takeRetainedValue() as? [String: Any] {
+            l.carregadorW = a[kIOPSPowerAdapterWattsKey] as? Int
+        }
     }
 }
 
@@ -660,6 +842,7 @@ struct Uso {
     var ciclosProjeto = 1000
     var tempBateria: Double? // °C
     var carregando = false
+    var amperagem: Int? // mA; negativo = a bateria está descarregando
 }
 
 /// Um cuidado com a bateria que vale mostrar agora. `avisar` = vira notificação, não só aparece no painel.
@@ -713,6 +896,7 @@ enum Monitor {
         u.ciclos = (prop("CycleCount") as? NSNumber)?.intValue
         u.ciclosProjeto = (prop("DesignCycleCount9C") as? NSNumber)?.intValue ?? 1000
         u.carregando = prop("IsCharging") as? Bool ?? false
+        u.amperagem = (prop("Amperage") as? NSNumber)?.intValue
         u.tempBateria = termometros?.bateria.flatMap(graus) ?? num("Temperature").map { $0 / 100 }
     }
 
@@ -885,6 +1069,64 @@ struct Proc: Identifiable, Equatable {
     }
 }
 
+/// Um app e quanto de energia ele está puxando agora.
+struct Gastao: Identifiable {
+    let nome: String
+    let energia: Double
+    var id: String { nome }
+}
+
+/// Quem está gastando bateria: a coluna POWER do `top`, a mesma ideia da aba Energia do Monitor de Atividade.
+enum Gastos {
+    /// Leva uns 2 s (o `top` precisa de duas amostras): rode fora da fila principal.
+    static func ler() -> [Gastao] {
+        let top = Shell.rodar("/usr/bin/top", ["-l", "2", "-s", "1", "-n", "20", "-o", "power", "-stats", "pid,power"]).saida
+        guard let ultima = top.components(separatedBy: "PID").last else { return [] } // a segunda amostra
+        var porPid: [Int32: Double] = [:]
+        for linha in ultima.split(separator: "\n").dropFirst() {
+            let c = linha.split(separator: " ", omittingEmptySubsequences: true)
+            guard c.count >= 2, let pid = Int32(c[0]),
+                  let p = Double(c[1].replacingOccurrences(of: ",", with: ".")), p > 0 else { continue }
+            porPid[pid] = p
+        }
+        guard !porPid.isEmpty else { return [] }
+        var caminhos: [Int32: String] = [:]
+        for linha in Shell.rodar("/bin/ps", ["-axo", "pid=,comm="]).saida.split(separator: "\n") {
+            let c = linha.trimmingCharacters(in: .whitespaces).split(separator: " ", maxSplits: 1)
+            if c.count == 2, let pid = Int32(c[0]), porPid[pid] != nil { caminhos[pid] = String(c[1]) }
+        }
+        var porApp: [String: Double] = [:]
+        for (pid, p) in porPid {
+            guard let caminho = caminhos[pid], let nome = nomeDoApp(caminho) else { continue }
+            porApp[nome, default: 0] += p
+        }
+        return porApp.map { Gastao(nome: $0.key, energia: $0.value) }.sorted { $0.energia > $1.energia }.prefix(4).map { $0 }
+    }
+
+    private static let ignorar: Set<String> = ["kernel_task", "top", "ps", "Coruja SBRLogic"]
+    private static let apelidos = ["WindowServer": "Tela e janelas", "mds_stores": "Spotlight indexando",
+                                   "mdworker_shared": "Spotlight indexando", "backupd": "Time Machine",
+                                   "softwareupdated": "Atualização do macOS", "photoanalysisd": "Fotos analisando",
+                                   "cloudd": "iCloud", "bird": "iCloud", "coreaudiod": "Som"]
+
+    /// ".../Google Chrome.app/.../Google Chrome Helper.app/..." vira "Google Chrome": ajudante conta como o app.
+    static func nomeDoApp(_ caminho: String) -> String? {
+        let nome: String
+        if let r = caminho.range(of: ".app/") ?? (caminho.hasSuffix(".app") ? caminho.range(of: ".app", options: .backwards) : nil) {
+            nome = (String(caminho[..<r.lowerBound]) as NSString).lastPathComponent
+        } else {
+            nome = (caminho as NSString).lastPathComponent
+        }
+        guard !nome.isEmpty, !ignorar.contains(nome) else { return nil }
+        if let apelido = apelidos[nome] { return apelido }
+        // drivers e serviços do sistema têm nome de máquina: traduz o que dá e agrupa o resto
+        if nome.contains("WLAN") || nome.contains("AirPort") { return "Wi-Fi" }
+        if nome.localizedCaseInsensitiveContains("bluetooth") { return "Bluetooth" }
+        if nome.hasPrefix("com.apple.") { return "macOS (sistema)" }
+        return nome
+    }
+}
+
 /// Uma vez que a tampa fechou e abriu.
 struct Sessao: Codable, Identifiable {
     var fechou: Date
@@ -919,12 +1161,15 @@ enum Permissao {
     static func instalar() -> Bool {
         let usuario = NSUserName()
         guard usuario.range(of: "^[A-Za-z0-9._-]+$", options: .regularExpression) != nil else { return false }
-        let regra = "\(usuario) ALL=(root) NOPASSWD: /usr/bin/pmset -a disablesleep 0, /usr/bin/pmset -a disablesleep 1"
+        // Sono (tampa) e Modo Pouca Energia. Só esses argumentos exatos: qualquer outro pmset continua pedindo senha.
+        let comandos = ["-a disablesleep 0", "-a disablesleep 1", "-a lowpowermode 0", "-a lowpowermode 1",
+                        "-b lowpowermode 1", "-c lowpowermode 0"]
+        let regra = "\(usuario) ALL=(root) NOPASSWD: " + comandos.map { "/usr/bin/pmset \($0)" }.joined(separator: ", ")
         let sh = """
         t=$(/usr/bin/mktemp) && printf '%s\\n' '\(regra)' > "$t" && /usr/sbin/visudo -cf "$t" >/dev/null \
         && /usr/bin/install -m 0440 -o root -g wheel "$t" \(arquivo); s=$?; /bin/rm -f "$t"; exit $s
         """
-        return admin(sh, aviso: "A Coruja SBRLogic quer liberar só o comando “pmset disablesleep” pro seu usuário. Nada além disso.")
+        return admin(sh, aviso: "A Coruja SBRLogic quer liberar pro seu usuário só os comandos do pmset de sono e de Modo Pouca Energia. Nada além disso.")
     }
 
     static func remover() -> Bool {
@@ -1177,6 +1422,7 @@ struct Painel: View {
             VStack(spacing: 4) { ForEach(Modo.allCases) { linha($0) } }
             situacao
             maquina
+            secaoEnergia
             if c.uso.capacidadeBateria != nil || c.uso.ciclos != nil { saudeBateria }
             Divider()
             opcoes
@@ -1219,7 +1465,7 @@ struct Painel: View {
             Label(c.pendente ? "Preciso da sua autorização pra aplicar" : "Falta uma autorização (é uma vez só)",
                   systemImage: "key.fill")
                 .font(.system(size: 12, weight: .semibold))
-            Text("Mexer no sono do Mac exige senha de admin. Eu libero só o comando “pmset disablesleep” pro seu usuário. Dá pra remover depois no menu ⋯.")
+            Text("Mexer no sono do Mac exige senha de admin. Eu libero pro seu usuário só os comandos do pmset de sono e de Modo Pouca Energia. Dá pra remover depois no menu ⋯.")
                 .font(.system(size: 11)).foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
             Button(c.autorizando ? "Esperando a senha…" : "Autorizar") { c.autorizar() }
@@ -1308,12 +1554,75 @@ struct Painel: View {
         let l = c.leitura
         return HStack(spacing: 6) {
             if let b = l.bateria {
-                chip(l.naTomada ? "Tomada · \(b)%" : "Bateria \(b)%",
-                     l.naTomada ? "powerplug.fill" : Coruja.iconeBateria(b), cor: corBateria(b))
+                chip(textoBateria(l, b), l.naTomada ? "powerplug.fill" : Coruja.iconeBateria(b), cor: corBateria(b))
             }
             chip(Coruja.textoCalor(l.calor) + (c.uso.temperatura.map { " · \(Int($0.rounded()))°C" } ?? ""),
                  iconeCalor(l.calor), cor: corCalor(l.calor))
         }
+    }
+
+    /// "Bateria 64% · 4h10", "Carregando 87% · 40 min" ou "Tomada · 100%".
+    private func textoBateria(_ l: Leitura, _ b: Int) -> String {
+        if !l.naTomada { return "Bateria \(b)%" + (l.minutosRestantes.map { " · \(Fmt.duracao(Double($0) * 60))" } ?? "") }
+        if c.uso.carregando { return "Carregando \(b)%" + (l.minutosParaEncher.map { " · \(Fmt.duracao(Double($0) * 60))" } ?? "") }
+        return "Tomada · \(b)%"
+    }
+
+    /// Modo Pouca Energia, carregador e quem está gastando.
+    private var secaoEnergia: some View {
+        let l = c.leitura
+        return VStack(alignment: .leading, spacing: 5) {
+            Text("ENERGIA").font(.system(size: 10, weight: .semibold)).foregroundStyle(.secondary)
+            HStack(spacing: 8) {
+                Image(systemName: "leaf.fill").font(.system(size: 11))
+                    .foregroundStyle(l.poucaEnergia ? Color.green : Color.secondary).frame(width: 16)
+                Text("Pouca energia").font(.system(size: 11.5))
+                Text(l.poucaEnergia ? "ligado" : "desligado").font(.system(size: 10.5)).foregroundStyle(.secondary)
+                Spacer(minLength: 4)
+                Picker("", selection: Binding(get: { c.poucaEnergia }, set: { c.escolherPoucaEnergia($0) })) {
+                    ForEach(PoucaEnergia.allCases) { Text($0.titulo).tag($0) }
+                }
+                .labelsHidden()
+                .pickerStyle(.menu)
+                .controlSize(.small)
+                .fixedSize()
+            }
+            .help("Modo Pouca Energia do macOS: o Mac fica um pouco mais lento e a bateria dura mais. \"Abaixo de 20%\" é da coruja: liga sozinho quando a bateria cai de 20% e desliga na tomada.")
+            if l.naTomada, let w = l.carregadorW {
+                medida("Carregador", "powerplug.fill", "\(w) W" + (c.uso.carregando ? " · carregando" : ""))
+            }
+            DisclosureGroup("Quem está gastando bateria", isExpanded: $c.gastoesAbertos) {
+                VStack(alignment: .leading, spacing: 4) {
+                    if c.gastoes.isEmpty { Text("Medindo…").foregroundStyle(.secondary) }
+                    let maior = max(20, c.gastoes.first?.energia ?? 20)
+                    ForEach(c.gastoes) { g in
+                        HStack(spacing: 8) {
+                            Text(g.nome).lineLimit(1).frame(width: 130, alignment: .leading)
+                            barra(g.energia / maior)
+                            Spacer(minLength: 4)
+                            Text("\(Int(g.energia.rounded()))").monospacedDigit().foregroundStyle(.secondary)
+                        }
+                    }
+                    Text("Número maior gasta mais. É a mesma medida da aba Energia do Monitor de Atividade.")
+                        .font(.system(size: 10)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                }
+                .padding(.top, 4)
+            }
+            .font(.system(size: 11))
+        }
+    }
+
+    /// Barrinha que vai do verde ao vermelho com a fração (ou na `cor` que vier).
+    private func barra(_ fracao: Double, cor: Color? = nil) -> some View {
+        let f = min(1, max(0, fracao))
+        return GeometryReader { g in
+            ZStack(alignment: .leading) {
+                Capsule().fill(Color.primary.opacity(0.08))
+                Capsule().fill(cor ?? Color(hue: 0.33 * (1 - f), saturation: 0.75, brightness: 0.85))
+                    .frame(width: max(4, g.size.width * f))
+            }
+        }
+        .frame(width: 80, height: 5)
     }
 
     /// Mini Monitor de Atividade: quatro linhas, barras que vão do verde ao vermelho com a carga.
@@ -1387,16 +1696,7 @@ struct Painel: View {
         HStack(spacing: 8) {
             Image(systemName: icone).font(.system(size: 11)).foregroundStyle(.secondary).frame(width: 16)
             Text(titulo).font(.system(size: 11.5)).frame(width: 72, alignment: .leading)
-            if let f = fracao.map({ min(1, max(0, $0)) }) {
-                GeometryReader { g in
-                    ZStack(alignment: .leading) {
-                        Capsule().fill(Color.primary.opacity(0.08))
-                        Capsule().fill(cor ?? Color(hue: 0.33 * (1 - f), saturation: 0.75, brightness: 0.85))
-                            .frame(width: max(4, g.size.width * f))
-                    }
-                }
-                .frame(width: 80, height: 5)
-            }
+            if let f = fracao { barra(f, cor: cor) }
             Spacer(minLength: 4)
             Text(valor).font(.system(size: 11, weight: .medium)).monospacedDigit().foregroundStyle(.secondary).lineLimit(1)
         }
@@ -1489,9 +1789,15 @@ struct Painel: View {
     }
 
     private var rodape: some View {
-        HStack(spacing: 8) {
-            Button { c.dormirJa() } label: { Label("Dormir agora", systemImage: "moon.fill") }
-            Button { c.apagarTela() } label: { Label("Apagar tela", systemImage: "display") }
+        HStack(spacing: 6) {
+            Button { c.dormirJa() } label: { Label("Dormir", systemImage: "moon.fill") }
+                .help("Põe o Mac pra dormir agora")
+            Button { c.travarJa() } label: { Label("Travar", systemImage: "lock.fill") }
+                .help("Trava a tela agora (pra voltar, só com a senha)")
+            if !c.discos.isEmpty {
+                Button { c.ejetarTudo() } label: { Label("Ejetar", systemImage: "eject.fill") }
+                    .help("Ejeta \(c.discos.map(\.lastPathComponent).joined(separator: ", ")) pra você poder tirar o cabo")
+            }
             Button { c.cafezinho.toggle() } label: {
                 Image(systemName: c.cafezinho ? "cup.and.saucer.fill" : "cup.and.saucer")
                     .foregroundStyle(c.cafezinho ? Color.accentColor : Color.secondary)
@@ -1499,6 +1805,7 @@ struct Painel: View {
             .help(c.cafezinho ? "Cafezinho ligado: a tela não apaga sozinha" : "Cafezinho: não deixar a tela apagar sozinha")
             Spacer()
             Menu {
+                Button("Apagar a tela") { c.apagarTela() }
                 if #available(macOS 13.0, *) {
                     Toggle("Abrir no login", isOn: Binding(get: { c.abreNoLogin }, set: { c.abreNoLogin = $0 }))
                 }
@@ -1761,17 +2068,20 @@ enum Teste {
             "thermometer.low", "thermometer.medium", "thermometer.high", "display", "cup.and.saucer.fill",
             "lock.fill", "speaker.wave.2.fill", "flame.fill", "key.fill", "checkmark.circle.fill", "moon.fill", "ellipsis.circle",
             "cpu", "memorychip", "internaldrive", "network", "cup.and.saucer", "bell.badge.fill", "battery.100",
-            "arrow.triangle.2.circlepath", "exclamationmark.triangle.fill",
+            "arrow.triangle.2.circlepath", "exclamationmark.triangle.fill", "leaf.fill", "eject.fill",
         ]
         let faltando = simbolos.filter { NSImage(systemSymbolName: $0, accessibilityDescription: nil) == nil }
         confere(faltando.isEmpty, "todos os ícones existem neste macOS" + (faltando.isEmpty ? "" : ", faltam: \(faltando)"))
 
         print("Cuidados com a bateria")
         func cs(_ nivel: Int? = 50, tomada: Bool = false, carregando: Bool = false, temp: Double? = 30, cap: Double? = 97,
-                ciclos: Int? = 100, cheiaHa: TimeInterval = 0) -> [String] {
+                ciclos: Int? = 100, cheiaHa: TimeInterval = 0, amperagem: Int? = nil) -> [String] {
             Coruja.cuidados(nivel: nivel, naTomada: tomada, carregando: carregando, temp: temp, capacidade: cap,
-                            ciclos: ciclos, ciclosProjeto: 1000, cheiaHa: cheiaHa).map(\.id)
+                            ciclos: ciclos, ciclosProjeto: 1000, cheiaHa: cheiaHa, amperagem: amperagem, carregadorW: 30).map(\.id)
         }
+        confere(cs(80, tomada: true, amperagem: -900) == ["carregador-fraco"], "na tomada e descendo: carregador fraco avisa")
+        confere(cs(80, tomada: true, carregando: true, amperagem: 2000).isEmpty, "carregando normal não avisa")
+        confere(cs(80, tomada: true, amperagem: -20).isEmpty, "segurando em 80% (carregamento otimizado) não avisa")
         confere(cs().isEmpty, "bateria de boa: nenhum alerta")
         confere(cs(tomada: true, carregando: true, temp: 39) == ["quente-carregando"], "quente carregando avisa")
         confere(cs(tomada: true, carregando: true, temp: 36).isEmpty, "morna carregando não incomoda")
@@ -1782,6 +2092,20 @@ enum Teste {
         confere(cs(8, tomada: true).isEmpty, "quase zero já na tomada não avisa")
         confere(cs(cap: 78) == ["gasta"], "capacidade abaixo de 80% avisa")
         confere(cs(ciclos: 950) == ["ciclos"], "ciclos perto do limite avisa")
+
+        print("Modo Pouca Energia e quem gasta")
+        let custom = "Battery Power:\n lowpowermode         1\n sleep 1\nAC Power:\n lowpowermode         0\n"
+        confere(PoucaEnergia.doSistema(custom) == .naBateria, "lê “na bateria” do pmset")
+        confere(PoucaEnergia.doSistema(custom.replacingOccurrences(of: "lowpowermode         0", with: "lowpowermode         1"))
+            == .sempre, "lê “sempre”")
+        confere(PoucaEnergia.doSistema("Battery Power:\n lowpowermode 0\nAC Power:\n lowpowermode 0\n") == .nunca, "lê “nunca”")
+        confere(Gastos.nomeDoApp("/Applications/Google Chrome.app/Contents/Frameworks/Google Chrome Framework.framework/Helpers/Google Chrome Helper (Renderer).app/Contents/MacOS/Google Chrome Helper (Renderer)")
+            == "Google Chrome", "ajudante do Chrome conta como Chrome")
+        confere(Gastos.nomeDoApp("/System/Library/PrivateFrameworks/SkyLight.framework/Resources/WindowServer") == "Tela e janelas",
+                "nome amigável pro WindowServer")
+        confere(Gastos.nomeDoApp("/usr/bin/top") == nil, "o próprio top fica de fora")
+        confere(Gastos.nomeDoApp("/System/Library/DriverExtensions/com.apple.DriverKit-AppleBCMWLAN.dext/com.apple.DriverKit-AppleBCMWLAN")
+            == "Wi-Fi", "driver de Wi-Fi vira “Wi-Fi”")
 
         print("Atualização")
         let k = Curve25519.Signing.PrivateKey()
@@ -1819,6 +2143,13 @@ enum Teste {
         confere(u.cpu != nil && u.memoriaUsada != nil && u.discoLivre != nil, "mini monitor lê CPU, memória e disco")
         print("  bateria: capacidade \(u.capacidadeBateria.map { "\(Int($0.rounded(.up)))%" } ?? "?") · \(u.ciclos.map(String.init) ?? "?") de \(u.ciclosProjeto) ciclos · \(u.tempBateria.map { "\(Int($0.rounded())) °C" } ?? "temperatura ?") · carregando: \(u.carregando ? "sim" : "não")")
         if l.bateria != nil { confere(u.capacidadeBateria != nil && u.ciclos != nil, "lê a saúde da bateria") }
+        let tempo = l.minutosRestantes.map { "dura ~\(Fmt.duracao(Double($0) * 60))" }
+            ?? l.minutosParaEncher.map { "enche em \(Fmt.duracao(Double($0) * 60))" } ?? "sem estimativa"
+        let lpm = PoucaEnergia.doSistema(Shell.rodar("/usr/bin/pmset", ["-g", "custom"]).saida).titulo
+        print("  tempo: \(tempo)   carregador: \(l.carregadorW.map { "\($0) W" } ?? "-")   pouca energia: \(l.poucaEnergia ? "ligado" : "desligado") (configurado: \(lpm))   amperagem: \(u.amperagem.map { "\($0) mA" } ?? "?")")
+        let g = Gastos.ler()
+        print("  gastando mais agora: \(g.map { "\($0.nome) \(Int($0.energia.rounded()))" }.joined(separator: ", "))")
+        confere(!g.isEmpty, "mede quem está gastando energia")
         print(falhas == 0 ? "Tudo certo." : "\(falhas) falha(s).")
         return falhas
     }
