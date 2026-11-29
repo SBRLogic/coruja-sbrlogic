@@ -78,7 +78,7 @@ struct TelaCheia: View {
                 Text(situacaoPlano).font(.system(size: 12)).foregroundStyle(venceLogo ? Color.orange : Color.secondary)
             }
             Spacer()
-            Button(venceLogo ? "Renovar com Pix" : c.pro ? "Meu plano" : "Conhecer o Pro") { c.planosAbertos = true }
+            Button(venceLogo ? "Renovar o Pro" : c.pro ? "Meu plano" : "Conhecer o Pro") { c.planosAbertos = true }
                 .buttonStyle(.borderedProminent)
         }
         .padding(.horizontal, 18)
@@ -365,17 +365,18 @@ struct AjustesWindows: View {
     }
 }
 
-// MARK: - Pix do Pro
+// MARK: - Pagamento do Pro (Pix ou cartão)
 
-/// Um Pix gerado pelo servidor (Firebase), esperando pagamento.
+/// Um pagamento gerado pelo servidor (Firebase), esperando cair: Pix (QR code e copia-e-cola) ou cartão (link da Efí).
 struct CobrancaPix {
     let txid: String
     let valor: String
-    let copiaECola: String
-    let imagem: NSImage?
+    var copiaECola: String?
+    var imagem: NSImage?
+    var link: URL? // cartão: a página de pagamento da Efí, onde a pessoa digita o cartão
 }
 
-/// O servidor do Pix. Sem endereço no Info.plist, o botão de assinar fica desligado.
+/// O servidor de pagamento. Sem endereço no Info.plist, os botões de assinar ficam desligados.
 enum Servidor {
     static var base: URL? { (Bundle.main.object(forInfoDictionaryKey: "CorujaServidor") as? String).flatMap(URL.init(string:)) }
     static let preco = "14,90" // o mesmo do servidor (logica.js)
@@ -384,15 +385,16 @@ enum Servidor {
 extension Coruja {
     var servidorPronto: Bool { Servidor.base != nil }
 
-    func gerarPix() {
+    /// Pix (QR code aqui mesmo) ou cartão (página da Efí no navegador). Os dois caem no mesmo vigia da licença.
+    func gerarPix(cartao: Bool = false) {
         guard let base = Servidor.base else { return }
         let email = emailPix.trimmingCharacters(in: .whitespacesAndNewlines)
         guard email.contains("@"), email.contains(".") else {
             pixStatus = "Coloque um e-mail válido: a licença fica ligada a ele."
             return
         }
-        pixStatus = "Gerando o Pix…"
-        var pedido = URLRequest(url: base.appendingPathComponent("cobranca"), timeoutInterval: 30)
+        pixStatus = cartao ? "Abrindo o pagamento com cartão…" : "Gerando o Pix…"
+        var pedido = URLRequest(url: base.appendingPathComponent(cartao ? "cartao" : "cobranca"), timeoutInterval: 30)
         pedido.httpMethod = "POST"
         pedido.setValue("application/json", forHTTPHeaderField: "Content-Type")
         pedido.httpBody = try? JSONSerialization.data(withJSONObject: ["email": email])
@@ -402,27 +404,30 @@ extension Coruja {
             DispatchQueue.main.async {
                 principal {
                     let c = Coruja.shared
-                    guard ok, let j = json, let txid = j["txid"] as? String, let copia = j["copiaECola"] as? String else {
-                        c.pixStatus = (json?["erro"] as? String) ?? "Não consegui gerar o Pix agora. Tente de novo em instantes."
+                    let copia = json?["copiaECola"] as? String
+                    let link = (json?["link"] as? String).flatMap(URL.init(string:)).flatMap { $0.scheme == "https" ? $0 : nil }
+                    guard ok, let j = json, let txid = j["txid"] as? String, cartao ? link != nil : copia != nil else {
+                        c.pixStatus = (json?["erro"] as? String)
+                            ?? (cartao ? "Não consegui abrir o pagamento com cartão agora." : "Não consegui gerar o Pix agora.") + " Tente de novo em instantes."
                         return
                     }
                     let imagem = (j["imagem"] as? String).flatMap { texto -> NSImage? in // "data:image/png;base64,…"
                         Data(base64Encoded: texto.components(separatedBy: ",").last ?? texto).flatMap(NSImage.init(data:))
                     }
                     let valor = (j["valor"] as? String ?? Servidor.preco).replacingOccurrences(of: ".", with: ",")
-                    c.pix = CobrancaPix(txid: txid, valor: valor, copiaECola: copia, imagem: imagem)
-                    c.pixStatus = "Esperando o pagamento…"
+                    c.pix = CobrancaPix(txid: txid, valor: valor, copiaECola: copia, imagem: imagem, link: link)
+                    c.pixStatus = cartao ? "Esperando a aprovação do cartão…" : "Esperando o pagamento…"
+                    if let link { NSWorkspace.shared.open(link) }
                     c.vigiarPix()
                 }
             }
         }.resume()
     }
 
-    /// Pergunta ao servidor a cada 3 s se o Pix caiu. Segue mesmo com a tela de planos fechada.
-    private func vigiarPix() {
+    /// Pergunta ao servidor a cada 3 s se o pagamento caiu, mesmo com a tela de planos fechada.
+    private func vigiarPix(desde inicio: Date = Date(), cada intervalo: TimeInterval = 3) {
         pixVigia?.invalidate()
-        let inicio = Date()
-        pixVigia = Timer.scheduledTimer(withTimeInterval: 3, repeats: true) { _ in
+        pixVigia = Timer.scheduledTimer(withTimeInterval: intervalo, repeats: true) { _ in
             principal { Coruja.shared.conferirPix(desde: inicio) }
         }
     }
@@ -433,10 +438,15 @@ extension Coruja {
             pararPix()
             return
         }
-        if Date().timeIntervalSince(inicio) > 3600 {
+        let passou = Date().timeIntervalSince(inicio)
+        if passou > (p.link == nil ? 3600 : 3 * 86_400) { // o Pix vale 1 hora; o link do cartão, 3 dias
             pararPix()
-            pixStatus = "Esse Pix venceu. Gere outro quando quiser."
+            pixStatus = p.link == nil ? "Esse Pix venceu. Gere outro quando quiser." : "Esse link de pagamento venceu. Gere outro quando quiser."
             return
+        }
+        if p.link != nil, passou > 3600, (pixVigia?.timeInterval ?? 0) < 300 { // cartão em análise: segue, mas sem pressa
+            vigiarPix(desde: inicio, cada: 300)
+            pixStatus = "O cartão ainda está em análise na Efí. A coruja segue conferindo e libera sozinha quando aprovar."
         }
         partes.queryItems = [URLQueryItem(name: "txid", value: p.txid)]
         guard let url = partes.url else { return }
@@ -463,9 +473,9 @@ extension Coruja {
     }
 
     func copiarPix() {
-        guard let p = pix else { return }
+        guard let codigo = pix?.copiaECola else { return }
         NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(p.copiaECola, forType: .string)
+        NSPasteboard.general.setString(codigo, forType: .string)
         pixStatus = "Código copiado. No app do banco: Pix > Pix Copia e Cola."
     }
 }
@@ -536,7 +546,7 @@ struct Planos: View {
                     "Controle da tampa e os 5 modos", "Proteções de bateria e calor",
                     "Saúde da bateria e Modo Pouca Energia", "Mini Monitor de Atividade",
                 ])
-                plano("Pro", "R$ \(Servidor.preco) por mês, no Pix", destaque: true, itens: [
+                plano("Pro", "R$ \(Servidor.preco) por mês, no Pix ou no cartão", destaque: true, itens: [
                     "Tudo do Grátis", "Histórico da bateria", "Ajustes \"Vim do Windows\"",
                     "E-mails principais do Outlook (em breve)", "Agenda do dia (em breve)",
                 ])
@@ -568,7 +578,7 @@ struct Planos: View {
         }
     }
 
-    /// Assinar ou renovar: e-mail -> QR code do Pix -> a coruja espera o pagamento e destrava sozinha.
+    /// Assinar ou renovar: e-mail -> Pix (QR code aqui) ou cartão (página da Efí) -> a coruja espera o pagamento e destrava sozinha.
     @ViewBuilder private var pagamento: some View {
         if let p = c.pix {
             HStack(alignment: .top, spacing: 16) {
@@ -577,27 +587,37 @@ struct Planos: View {
                         .background(Color.white).cornerRadius(6)
                 }
                 VStack(alignment: .leading, spacing: 8) {
-                    Text("Pix de R$ \(p.valor) · Coruja Pro, 1 mês").font(.system(size: 14, weight: .semibold))
-                    Text("Abra o app do seu banco, escolha Pix e leia o QR code. Ou copie o código e use o Pix Copia e Cola.")
-                        .font(.system(size: 11.5)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-                    Button { c.copiarPix() } label: { Label("Copiar código Pix", systemImage: "doc.on.doc") }
+                    if let link = p.link {
+                        Text("Cartão de R$ \(p.valor) · Coruja Pro, 1 mês").font(.system(size: 14, weight: .semibold))
+                        Text("Pague na página da Efí que abriu no navegador. A coruja libera sozinha quando o cartão for aprovado.")
+                            .font(.system(size: 11.5)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                        Button { NSWorkspace.shared.open(link) } label: { Label("Abrir a página de pagamento", systemImage: "creditcard") }
+                    } else {
+                        Text("Pix de R$ \(p.valor) · Coruja Pro, 1 mês").font(.system(size: 14, weight: .semibold))
+                        Text("Abra o app do seu banco, escolha Pix e leia o QR code. Ou copie o código e use o Pix Copia e Cola.")
+                            .font(.system(size: 11.5)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                        Button { c.copiarPix() } label: { Label("Copiar código Pix", systemImage: "doc.on.doc") }
+                    }
                     if let s = c.pixStatus {
                         Label(s, systemImage: "hourglass").font(.system(size: 11.5)).foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
                     Button("Cancelar") { c.pararPix() }.controlSize(.small)
                 }
             }
             .padding(12)
+            .frame(maxWidth: .infinity, alignment: .leading)
             .background(RoundedRectangle(cornerRadius: 12).fill(Color.accentColor.opacity(0.08)))
         } else {
             VStack(alignment: .leading, spacing: 6) {
                 Text(c.pro ? "Renovar por mais um mês" : "Assinar o Pro").font(.system(size: 12, weight: .semibold))
+                TextField("Seu e-mail (a licença fica ligada a ele)", text: $c.emailPix).textFieldStyle(.roundedBorder)
                 HStack {
-                    TextField("Seu e-mail (a licença fica ligada a ele)", text: $c.emailPix).textFieldStyle(.roundedBorder)
                     Button { c.gerarPix() } label: { Label("Gerar Pix de R$ \(Servidor.preco)", systemImage: "qrcode") }
                         .buttonStyle(.borderedProminent)
-                        .disabled(!c.servidorPronto)
+                    Button { c.gerarPix(cartao: true) } label: { Label("Pagar com cartão", systemImage: "creditcard") }
                 }
+                .disabled(!c.servidorPronto)
                 if let s = c.pixStatus {
                     Text(s).font(.system(size: 11.5)).foregroundStyle(s.hasPrefix("Pagamento confirmado") ? Color.green : Color.secondary)
                 }

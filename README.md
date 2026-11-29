@@ -108,7 +108,7 @@ O botão ⤢ no canto do painel abre a **Coruja completa**: uma janela, que vai 
 - **Ajustes "Vim do Windows":** rolar igual ao Windows, tocar pra clicar, F1 a F12 como teclas normais, mostrar a extensão dos arquivos e prints numa pasta Capturas.
 - **E-mails principais e Agenda do dia**, do Outlook: chegam numa próxima versão.
 
-O Pro custa **R$ 14,90 por mês, no Pix**, direto na janela: a coruja mostra o QR code, você paga no app do banco e ela destrava sozinha quando o Pix cai. Faltando poucos dias pra vencer, ela avisa pra renovar. A licença também pode ser ativada colando uma chave.
+O Pro custa **R$ 14,90 por mês, no Pix ou no cartão**, direto na janela. No Pix, a coruja mostra o QR code, você paga no app do banco e ela destrava sozinha quando o Pix cai. No cartão, ela abre a página de pagamento da Efí no navegador (o número do cartão fica só lá) e destrava sozinha quando o cartão é aprovado. Faltando poucos dias pra vencer, ela avisa pra renovar. A licença também pode ser ativada colando uma chave.
 
 ## Como instalar (passo a passo)
 
@@ -219,7 +219,7 @@ Por dentro:
 1. Suba `CFBundleShortVersionString` e `CFBundleVersion` no `Info.plist`.
 2. Rode `./build.sh publicar "o que mudou"`.
 
-Licenças do Pro são um JSON assinado com outra chave Ed25519, separada da de atualização (item `coruja-sbrlogic-licencas` no Keychain), porque é ela que vai morar no servidor do Pix. Pra emitir uma licença na mão:
+Licenças do Pro são um JSON assinado com outra chave Ed25519, separada da de atualização (item `coruja-sbrlogic-licencas` no Keychain), porque é ela que vai morar no servidor de pagamento. Pra emitir uma licença na mão:
 
 ```bash
 security find-generic-password -s coruja-sbrlogic-licencas -a assinatura -w | "build/Coruja SBRLogic.app/Contents/MacOS/Coruja" --emitir-licenca pessoa@exemplo.com 30

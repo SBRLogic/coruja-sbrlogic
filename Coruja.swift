@@ -2387,6 +2387,11 @@ enum Previa {
             foto(Painel(c: Coruja.shared), aparencia, "\(pasta)/painel-\(nome).png")
             foto(TelaCheia(c: Coruja.shared).frame(width: 1120, height: 780), aparencia, "\(pasta)/janela-\(nome).png")
             foto(Planos(c: Coruja.shared), aparencia, "\(pasta)/planos-\(nome).png")
+            // Cartão esperando aprovação, pra conferir o desenho sem servidor
+            Coruja.shared.pix = CobrancaPix(txid: "previa", valor: Servidor.preco, link: URL(string: "https://pagamento.efipay.com.br"))
+            Coruja.shared.pixStatus = "Esperando a aprovação do cartão…"
+            foto(Planos(c: Coruja.shared), aparencia, "\(pasta)/planos-cartao-\(nome).png")
+            Coruja.shared.pararPix()
         }
     }
 
