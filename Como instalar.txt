@@ -1,0 +1,44 @@
+Coruja SBRLogic 🦉
+
+Decide se o Mac dorme ou continua ligado quando você fecha a tampa.
+Fica na barra de menu, lá em cima, perto do relógio.
+
+COMO INSTALAR
+
+1. Arraste a Coruja SBRLogic pra pasta Aplicativos (o atalho está aqui do lado).
+
+2. Abra a coruja. Na primeira vez o macOS vai bloquear, porque o app não veio da App Store.
+   Clique em OK, vá em Ajustes do Sistema > Privacidade e Segurança, role até o fim
+   e clique em "Abrir Mesmo Assim". Confirme com a sua senha. Isso só acontece uma vez.
+
+   Quem prefere o Terminal pode liberar com:
+   xattr -dr com.apple.quarantine "/Applications/Coruja SBRLogic.app"
+
+3. A coruja aparece na barra de menu. Clique nela pra abrir o painel.
+
+4. Na primeira vez que você trocar de modo, ela pede a senha de administrador.
+   Isso libera só o comando "pmset disablesleep" pro seu usuário, nada além disso.
+   Dá pra remover depois no menu (...) do painel.
+
+O QUE APARECE NO PAINEL
+
+Modos de tampa, bateria e temperatura coloridas, e um mini Monitor de Atividade
+(CPU, memória, disco e rede).
+
+ATUALIZAÇÕES
+
+A coruja se atualiza sozinha: quando sai versão nova, ela baixa, troca e reabre.
+Não precisa instalar de novo. Pra forçar: menu (...) > Procurar atualização.
+
+COMO LER A CORUJA
+
+Olho aberto: pode fechar a tampa que o Mac segue ligado.
+Olho fechado: fechou a tampa, o Mac dorme.
+
+Precisa de macOS 12 (Monterey) ou mais novo: todo MacBook de 2015 pra cá, Intel ou Apple Silicon.
+
+SE DER RUIM
+
+Se o Mac parar de dormir ao fechar a tampa e a coruja não estiver aberta,
+rode no Terminal:
+sudo pmset -a disablesleep 0

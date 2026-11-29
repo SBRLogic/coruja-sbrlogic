@@ -28,6 +28,8 @@ A coruja na barra mostra a resposta de bate-pronto. **Olho aberto:** pode fechar
 - **Cafezinho:** impede a tela de apagar sozinha, o mesmo que o KeepingYouAwake fazia. Fica lembrado mesmo depois de reiniciar.
 - **Diário da tampa:** quanto tempo ficou fechada, quanto de bateria foi e se dormiu. Ao abrir a tampa chega uma notificação com o resumo.
 - **Monitor externo + tomada:** o próprio macOS já fica ligado de tampa fechada. A coruja só avisa.
+- **Atualiza sozinha:** ao abrir e uma vez por dia, confere a release mais nova no GitHub. Se tiver versão nova, baixa, confere a assinatura, troca o app e reabre. Dá pra forçar em ⋯ → Procurar atualização.
+- **Máquina agora:** um Monitor de Atividade de bolso no painel, com CPU, memória, disco (espaço livre e, passando o mouse, leitura e gravação) e rede. A temperatura em graus aparece junto do estado térmico quando o Mac deixa ler os sensores.
 
 ## Como funciona por baixo
 
@@ -47,6 +49,7 @@ A tampa é lida direto do kernel (`AppleClamshellState` no IORegistry, com aviso
 ## Build
 
 Precisa só das Command Line Tools (`swiftc`). Sem Xcode e sem dependências: é um arquivo Swift só.
+Roda do macOS 12 (Monterey) em diante, em Mac Intel e Apple Silicon: todo MacBook de 2015 pra cá.
 
 ```bash
 ./build.sh
@@ -60,7 +63,28 @@ Precisa só das Command Line Tools (`swiftc`). Sem Xcode e sem dependências: é
 "build/Coruja SBRLogic.app/Contents/MacOS/Coruja" --teste
 ```
 
-O primeiro só compila em `build/`. O segundo compila, instala em `~/Applications` e abre. O terceiro roda os testes da regra e mostra o que os sensores estão lendo; não mexe no sono.
+```bash
+./build.sh pacote
+```
+
+O primeiro só compila em `build/`. O segundo compila, instala em `~/Applications` e abre. O terceiro roda os testes da regra e mostra o que os sensores estão lendo; não mexe no sono. O quarto gera o `.dmg` universal em `dist/`, pronto pra mandar pra alguém.
+
+## Publicar uma versão nova
+
+1. No `Info.plist`, suba `CFBundleShortVersionString` (ex.: 1.3) e `CFBundleVersion` (o número de build, sempre maior que o anterior).
+2. Rode:
+
+```bash
+./build.sh publicar "o que mudou"
+```
+
+Ele compila pra Intel e Apple Silicon, gera o `.dmg`, assina o `.zip` e cria a release no GitHub. Quem já tem a coruja recebe sozinho em até um dia.
+
+A assinatura usa uma chave Ed25519 guardada no Keychain (item `coruja-sbrlogic`). O app só instala o que foi assinado com ela, então nem quem mexer no GitHub consegue empurrar um app falso. **Guarde um backup dessa chave** num gerenciador de senhas: sem ela, nenhuma versão nova é aceita por quem já instalou. Pra ver a chave:
+
+```bash
+security find-generic-password -s coruja-sbrlogic -a assinatura -w
+```
 
 ## Se der ruim
 

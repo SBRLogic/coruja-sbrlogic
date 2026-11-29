@@ -6,6 +6,8 @@
 // Na primeira vez o app pede senha de admin e libera só esse comando (ver `Permissao`).
 
 import AppKit
+import Combine
+import CryptoKit
 import IOKit
 import IOKit.ps
 import IOKit.pwr_mgt
@@ -22,38 +24,89 @@ enum Entrada {
         if args.count > 2, args[1] == "--desenhos" { Desenho.exportar(para: args[2]); return }
         if args.count > 2, args[1] == "--previa" { Previa.salvar(em: args[2]); return }
         if args.contains("--teste") { exit(Teste.rodar()) }
-        CorujaApp.main()
-    }
-}
-
-struct CorujaApp: App {
-    @NSApplicationDelegateAdaptor(Delegado.self) private var delegado
-    @StateObject private var c = Coruja.shared
-
-    var body: some Scene {
-        MenuBarExtra {
-            Painel(c: c)
-        } label: {
-            Image(nsImage: Desenho.barra(acordada: c.acordada))
+        if args.contains("--chave-nova") { Chave.nova(); return } // só pra quem publica (ver build.sh)
+        if args.contains("--chave-publica") { exit(Chave.publica()) }
+        if args.count > 2, args[1] == "--assinar" { exit(Chave.assinar(args[2])) }
+        if args.count > 3, args[1] == "--conferir" {
+            exit(Atualizacao.assinaturaValida(FileManager.default.contents(atPath: args[2]) ?? Data(), args[3]) ? 0 : 1)
         }
-        .menuBarExtraStyle(.window)
+        let app = NSApplication.shared
+        let delegado = Delegado()
+        app.delegate = delegado
+        app.setActivationPolicy(.accessory) // só barra de menu, sem ícone no Dock
+        withExtendedLifetime(delegado) { app.run() }
     }
 }
 
+/// Timer, notificação, sinal e IOKit já chamam a gente na fila principal: entra na MainActor direto.
+/// (`MainActor.assumeIsolated` checaria isso em runtime, mas no Intel com macOS 12 essa checagem depende
+/// de uma biblioteca de compatibilidade que as Command Line Tools não trazem. O app não usa async/await.)
+func principal(_ bloco: @MainActor () -> Void) {
+    withoutActuallyEscaping(bloco) { unsafeBitCast($0, to: (() -> Void).self)() }
+}
+
+/// A coruja na barra de menu e o painel num popover. AppKit puro pra rodar desde o macOS 12
+/// (o MenuBarExtra do SwiftUI só existe do 13 em diante).
+@MainActor
 final class Delegado: NSObject, NSApplicationDelegate {
+    private var item: NSStatusItem?
+    private let popover = NSPopover()
+    private var observador: AnyCancellable?
     private var sinal: DispatchSourceSignal?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        let painel = NSHostingController(rootView: Painel(c: Coruja.shared))
+        if #available(macOS 13.0, *) { painel.sizingOptions = .preferredContentSize }
+        popover.contentViewController = painel
+        popover.behavior = .transient
+        let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        item.button?.target = self
+        item.button?.action = #selector(alternar)
+        self.item = item
+        atualizar()
+        observador = Coruja.shared.objectWillChange.sink { [weak self] _ in
+            // o objectWillChange chega antes da mudança: atualiza na próxima volta
+            DispatchQueue.main.async { principal { self?.atualizar() } }
+        }
+
+        // Procura versão nova 10 s depois de abrir e depois uma vez por dia.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 10) { principal { Coruja.shared.procurarAtualizacao(manual: false) } }
+        Timer.scheduledTimer(withTimeInterval: 86_400, repeats: true) { _ in
+            principal { Coruja.shared.procurarAtualizacao(manual: false) }
+        }
+
         // `pkill Coruja` também passa pelo encerramento normal, que devolve o sono.
         signal(SIGTERM, SIG_IGN)
         let s = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .main)
-        s.setEventHandler { MainActor.assumeIsolated { NSApp.terminate(nil) } }
+        s.setEventHandler { principal { NSApp.terminate(nil) } }
         s.resume()
         sinal = s
     }
 
     func applicationWillTerminate(_ notification: Notification) {
         Coruja.shared.aoSair()
+    }
+
+    private func atualizar() {
+        item?.button?.image = Desenho.barra(acordada: Coruja.shared.acordada)
+        if popover.isShown { ajustarTamanho() }
+    }
+
+    /// Do macOS 13 em diante o NSHostingController já avisa o popover do tamanho; no 12 a gente mede.
+    private func ajustarTamanho() {
+        if #unavailable(macOS 13.0), let v = popover.contentViewController?.view { popover.contentSize = v.fittingSize }
+    }
+
+    @objc private func alternar() {
+        guard let botao = item?.button else { return }
+        if popover.isShown {
+            popover.performClose(nil)
+            return
+        }
+        ajustarTamanho()
+        NSApp.activate(ignoringOtherApps: true) // sem isso o popover não fecha ao clicar fora
+        popover.show(relativeTo: botao.bounds, of: botao, preferredEdge: .minY)
+        popover.contentViewController?.view.window?.makeKey()
     }
 }
 
@@ -101,6 +154,7 @@ final class Coruja: ObservableObject {
     static let shared = Coruja()
 
     @Published private(set) var leitura = Leitura()
+    @Published private(set) var uso = Uso()
     @Published private(set) var modo: Modo = .dormir
     @Published private(set) var prazo: Date?
     @Published private(set) var alvo: Proc?
@@ -110,6 +164,8 @@ final class Coruja: ObservableObject {
     @Published private(set) var autorizando = false
     @Published private(set) var diario: [Sessao] = []
     @Published var erro: String?
+    @Published private(set) var info: String?
+    private var procurando = false
 
     @Published var travarAoFechar = true { didSet { ud.set(travarAoFechar, forKey: "travar") } }
     @Published var piar = true { didSet { ud.set(piar, forKey: "piar") } }
@@ -120,7 +176,6 @@ final class Coruja: ObservableObject {
     // Estado só da tela. Fica aqui porque no SDK novo @State virou macro, e a macro só vem com o Xcode.
     @Published var processos: [Proc] = []
     @Published var escolhendo = false
-    @Published var piscando = false
 
     private let ud = UserDefaults.standard
     private var relogio: Timer?
@@ -155,15 +210,15 @@ final class Coruja: ObservableObject {
         atividade = ProcessInfo.processInfo.beginActivity(
             options: .userInitiatedAllowingIdleSystemSleep, reason: "Coruja de olho na tampa e na bateria")
         relogio = Timer.scheduledTimer(withTimeInterval: 3, repeats: true) { _ in
-            MainActor.assumeIsolated { Coruja.shared.tick() }
+            principal { Coruja.shared.tick() }
         }
         Tampa.observar { fechada in Coruja.shared.tampaMudou(fechada: fechada) }
         let nc = NSWorkspace.shared.notificationCenter
         nc.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: .main) { _ in
-            MainActor.assumeIsolated { Coruja.shared.vaiDormir() }
+            principal { Coruja.shared.vaiDormir() }
         }
         nc.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { _ in
-            MainActor.assumeIsolated { Coruja.shared.acordou() }
+            principal { Coruja.shared.acordou() }
         }
         tick()
     }
@@ -253,31 +308,36 @@ final class Coruja: ObservableObject {
     func autorizar() {
         guard !autorizando else { return }
         autorizando = true
-        Task.detached {
+        DispatchQueue.global().async { // a janela de senha trava quem chama: espera fora da fila principal
             let ok = Permissao.instalar()
-            await MainActor.run {
-                let c = Coruja.shared
-                c.autorizando = false
-                c.autorizado = Permissao.instalada
-                if !ok, !c.autorizado { c.erro = "Sem autorização eu só consigo olhar, não mexer." }
-                c.ultimaTentativa = nil
-                c.tick()
+            DispatchQueue.main.async {
+                principal {
+                    let c = Coruja.shared
+                    c.autorizando = false
+                    c.autorizado = Permissao.instalada
+                    if !ok, !c.autorizado { c.erro = "Sem autorização eu só consigo olhar, não mexer." }
+                    c.ultimaTentativa = nil
+                    c.tick()
+                }
             }
         }
     }
 
     func desautorizar() {
-        Task.detached {
+        DispatchQueue.global().async {
             let ok = Permissao.remover()
-            await MainActor.run {
-                let c = Coruja.shared
-                c.autorizado = Permissao.instalada
-                if ok { c.definir(.dormir) }
-                c.tick()
+            DispatchQueue.main.async {
+                principal {
+                    let c = Coruja.shared
+                    c.autorizado = Permissao.instalada
+                    if ok { c.definir(.dormir) }
+                    c.tick()
+                }
             }
         }
     }
 
+    @available(macOS 13.0, *) // no macOS 12 adiciona em Ajustes > Usuários e Grupos > Itens de Login
     var abreNoLogin: Bool {
         get { SMAppService.mainApp.status == .enabled }
         set {
@@ -287,6 +347,26 @@ final class Coruja: ObservableObject {
                 erro = "Não consegui mexer no login: \(error.localizedDescription)"
             }
             objectWillChange.send()
+        }
+    }
+
+    func procurarAtualizacao(manual: Bool) {
+        guard !procurando else { return }
+        procurando = true
+        if manual { info = "Procurando versão nova…" }
+        Atualizacao.procurar { r in
+            DispatchQueue.main.async { principal { Coruja.shared.terminouProcura(r, manual: manual) } }
+        }
+    }
+
+    private func terminouProcura(_ r: Atualizacao.Resultado, manual: Bool) {
+        procurando = false
+        switch r {
+        case .emDia: info = manual ? "Você já está na versão mais nova (V\(Coruja.versao))." : nil
+        case .falhou(let motivo): info = manual ? motivo : nil
+        case .instalou(let versao):
+            Aviso.mandar("Coruja atualizada", "Agora você está na versão \(versao).")
+            Atualizacao.reabrir()
         }
     }
 
@@ -300,6 +380,7 @@ final class Coruja: ObservableObject {
 
     func tick() {
         leitura = Sensor.ler()
+        uso = Monitor.ler()
         autorizado = Permissao.instalada // percebe se alguém criou ou apagou o arquivo por fora
         if leitura.tampaFechada != ultimaTampa { tampaMudou(fechada: leitura.tampaFechada) }
         if let s = segurarAte, s > Date() { return } // acabou de mandar dormir: não atrapalha
@@ -438,12 +519,18 @@ final class Coruja: ObservableObject {
 
     nonisolated static func iconeBateria(_ n: Int) -> String {
         switch n {
-        case 88...: "battery.100percent"
-        case 63...: "battery.75percent"
-        case 38...: "battery.50percent"
-        case 13...: "battery.25percent"
-        default: "battery.0percent"
+        case 88...: "battery.100" // nomes antigos: existem do macOS 12 ao atual
+        case 63...: "battery.75"
+        case 38...: "battery.50"
+        case 13...: "battery.25"
+        default: "battery.0"
         }
+    }
+
+    /// "1.0" vira "1", "1.1" fica "1.1".
+    nonisolated static var versao: String {
+        let v = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0"
+        return v.hasSuffix(".0") ? String(v.dropLast(2)) : v
     }
 
     nonisolated static func textoCalor(_ t: ProcessInfo.ThermalState) -> String {
@@ -507,6 +594,153 @@ enum Sensor {
     }
 }
 
+// MARK: - Mini monitor (CPU, memória, disco, rede e temperatura)
+
+struct Uso {
+    var cpu: Double? // 0 a 1
+    var memoriaUsada: Double? // bytes
+    var memoriaTotal = Double(ProcessInfo.processInfo.physicalMemory)
+    var discoLivre: Double?
+    var discoTotal: Double?
+    var discoLe = 0.0 // bytes por segundo
+    var discoGrava = 0.0
+    var redeDesce = 0.0
+    var redeSobe = 0.0
+    var temperatura: Double? // °C, quando o Mac deixa ler
+}
+
+@MainActor
+enum Monitor {
+    private static let host = mach_host_self()
+    private static var cpuAntes: [UInt32]?
+    private static var antes: (disco: (UInt64, UInt64), rede: (UInt64, UInt64), quando: Date)?
+
+    static func ler() -> Uso {
+        var u = Uso()
+        u.cpu = cpu()
+        u.memoriaUsada = memoriaUsada()
+        let volume = try? URL(fileURLWithPath: "/").resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey,
+                                                                             .volumeTotalCapacityKey])
+        u.discoLivre = volume?.volumeAvailableCapacityForImportantUsage.map(Double.init)
+        u.discoTotal = volume?.volumeTotalCapacity.map(Double.init)
+        let agora = Date(), disco = discoBytes(), rede = redeBytes()
+        if let a = antes {
+            let dt = max(0.5, agora.timeIntervalSince(a.quando))
+            func taxa(_ novo: UInt64, _ velho: UInt64) -> Double { novo >= velho ? Double(novo - velho) / dt : 0 }
+            u.discoLe = taxa(disco.0, a.disco.0)
+            u.discoGrava = taxa(disco.1, a.disco.1)
+            u.redeDesce = taxa(rede.0, a.rede.0)
+            u.redeSobe = taxa(rede.1, a.rede.1)
+        }
+        antes = (disco, rede, agora)
+        u.temperatura = temperatura()
+        return u
+    }
+
+    /// Fração do tempo de CPU ocupado desde a última leitura, todos os núcleos juntos.
+    private static func cpu() -> Double? {
+        var info = host_cpu_load_info()
+        var n = mach_msg_type_number_t(MemoryLayout<host_cpu_load_info>.size / MemoryLayout<integer_t>.size)
+        let r = withUnsafeMutablePointer(to: &info) {
+            $0.withMemoryRebound(to: integer_t.self, capacity: Int(n)) { host_statistics(host, HOST_CPU_LOAD_INFO, $0, &n) }
+        }
+        guard r == KERN_SUCCESS else { return nil }
+        let agora = [info.cpu_ticks.0, info.cpu_ticks.1, info.cpu_ticks.2, info.cpu_ticks.3] // usuário, sistema, ocioso, nice
+        defer { cpuAntes = agora }
+        guard let a = cpuAntes else { return nil }
+        let d = zip(agora, a).map { Double($0 &- $1) }
+        let total = d.reduce(0, +)
+        return total > 0 ? (total - d[2]) / total : nil
+    }
+
+    /// O "Memória usada" do Monitor de Atividade: memória dos apps + fixa + comprimida.
+    private static func memoriaUsada() -> Double? {
+        var vm = vm_statistics64()
+        var n = mach_msg_type_number_t(MemoryLayout<vm_statistics64>.size / MemoryLayout<integer_t>.size)
+        let r = withUnsafeMutablePointer(to: &vm) {
+            $0.withMemoryRebound(to: integer_t.self, capacity: Int(n)) { host_statistics64(host, HOST_VM_INFO64, $0, &n) }
+        }
+        guard r == KERN_SUCCESS else { return nil }
+        let paginas = Double(vm.internal_page_count) - Double(vm.purgeable_count) + Double(vm.wire_count)
+            + Double(vm.compressor_page_count)
+        return paginas * Double(vm_kernel_page_size)
+    }
+
+    private static func discoBytes() -> (UInt64, UInt64) {
+        var it: io_iterator_t = 0
+        guard IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching("IOBlockStorageDriver"), &it) == KERN_SUCCESS
+        else { return (0, 0) }
+        defer { IOObjectRelease(it) }
+        var le: UInt64 = 0, grava: UInt64 = 0
+        var s = IOIteratorNext(it)
+        while s != 0 {
+            if let st = IORegistryEntryCreateCFProperty(s, "Statistics" as CFString, kCFAllocatorDefault, 0)?
+                .takeRetainedValue() as? [String: Any] {
+                le += (st["Bytes (Read)"] as? NSNumber)?.uint64Value ?? 0
+                grava += (st["Bytes (Write)"] as? NSNumber)?.uint64Value ?? 0
+            }
+            IOObjectRelease(s)
+            s = IOIteratorNext(it)
+        }
+        return (le, grava)
+    }
+
+    /// Bytes nas interfaces físicas (en0, en1…). VPN e afins ficam de fora pra não contar em dobro.
+    private static func redeBytes() -> (UInt64, UInt64) {
+        var lista: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&lista) == 0, let primeira = lista else { return (0, 0) }
+        defer { freeifaddrs(lista) }
+        var desce: UInt64 = 0, sobe: UInt64 = 0
+        for p in sequence(first: primeira, next: { $0.pointee.ifa_next }) {
+            let ifa = p.pointee
+            guard let endereco = ifa.ifa_addr, endereco.pointee.sa_family == UInt8(AF_LINK),
+                  String(cString: ifa.ifa_name).hasPrefix("en"),
+                  let dados = ifa.ifa_data?.assumingMemoryBound(to: if_data.self) else { continue }
+            desce += UInt64(dados.pointee.ifi_ibytes)
+            sobe += UInt64(dados.pointee.ifi_obytes)
+        }
+        return (desce, sobe)
+    }
+
+    // Temperatura: a Apple não tem API pública. Estes sensores HID do IOKit são o que apps como o Stats usam.
+    // Se um dia sumirem, fica nil e a coruja mostra só o estado térmico (Fresco, Morno...).
+    private typealias CriarCliente = @convention(c) (CFAllocator?) -> Unmanaged<AnyObject>?
+    private typealias Filtrar = @convention(c) (AnyObject, CFDictionary) -> Int32
+    private typealias Servicos = @convention(c) (AnyObject) -> Unmanaged<CFArray>?
+    private typealias Propriedade = @convention(c) (AnyObject, CFString) -> Unmanaged<AnyObject>?
+    private typealias Evento = @convention(c) (AnyObject, Int64, Int32, Int64) -> Unmanaged<AnyObject>?
+    private typealias Valor = @convention(c) (AnyObject, Int32) -> Double
+
+    private static let termometros: (cliente: AnyObject, sensores: [AnyObject], evento: Evento, valor: Valor)? = {
+        guard let h = dlopen(nil, RTLD_NOW),
+              let criar = dlsym(h, "IOHIDEventSystemClientCreate"), let filtrar = dlsym(h, "IOHIDEventSystemClientSetMatching"),
+              let servicos = dlsym(h, "IOHIDEventSystemClientCopyServices"),
+              let propriedade = dlsym(h, "IOHIDServiceClientCopyProperty"),
+              let evento = dlsym(h, "IOHIDServiceClientCopyEvent"), let valor = dlsym(h, "IOHIDEventGetFloatValue"),
+              let cliente = unsafeBitCast(criar, to: CriarCliente.self)(kCFAllocatorDefault)?.takeRetainedValue()
+        else { return nil }
+        _ = unsafeBitCast(filtrar, to: Filtrar.self)(cliente, ["PrimaryUsagePage": 0xFF00, "PrimaryUsage": 5] as CFDictionary)
+        guard let todos = unsafeBitCast(servicos, to: Servicos.self)(cliente)?.takeRetainedValue() as? [AnyObject]
+        else { return nil }
+        let nome = unsafeBitCast(propriedade, to: Propriedade.self)
+        // os sensores "tdie" ficam nos núcleos do processador; sem eles, usa todos
+        let nucleos = todos.filter { (nome($0, "Product" as CFString)?.takeRetainedValue() as? String)?.contains("tdie") == true }
+        let sensores = nucleos.isEmpty ? todos : nucleos
+        guard !sensores.isEmpty else { return nil }
+        return (cliente, sensores, unsafeBitCast(evento, to: Evento.self), unsafeBitCast(valor, to: Valor.self))
+    }()
+
+    private static func temperatura() -> Double? {
+        guard let t = termometros else { return nil }
+        let graus = t.sensores.compactMap { s -> Double? in
+            guard let e = t.evento(s, 15, 0, 0)?.takeRetainedValue() else { return nil } // 15 = temperatura
+            let v = t.valor(e, 15 << 16)
+            return (1.0...130.0).contains(v) ? v : nil
+        }
+        return graus.isEmpty ? nil : graus.reduce(0, +) / Double(graus.count)
+    }
+}
+
 /// Avisa na hora que a tampa abre ou fecha (mensagem kIOPMMessageClamshellStateChange do kernel).
 enum Tampa {
     nonisolated(unsafe) private static var aoMudar: (@MainActor (Bool) -> Void)?
@@ -519,7 +753,7 @@ enum Tampa {
         IOServiceAddInterestNotification(porta, Sensor.raiz, kIOGeneralInterest, { _, _, tipo, arg in
             guard tipo == 0xE003_4100 else { return } // iokit_family_msg(sub_iokit_powermanagement, 0x100)
             let fechada = UInt(bitPattern: arg) & 1 != 0
-            MainActor.assumeIsolated { Tampa.aoMudar?(fechada) }
+            principal { Tampa.aoMudar?(fechada) }
         }, nil, &inscricao)
     }
 }
@@ -698,6 +932,106 @@ enum Som {
     }
 }
 
+/// Atualização automática: confere o coruja.json da release mais nova no GitHub, baixa o .zip,
+/// confere a assinatura Ed25519 e troca o app no lugar. Só instala o que foi assinado com a chave
+/// privada de quem publica, que fica no Keychain desse Mac (nunca no repositório).
+enum Atualizacao {
+    enum Resultado { case emDia, instalou(String), falhou(String) }
+    private struct Manifesto: Decodable { let versao: String; let build: Int; let zip: URL; let assinatura: String }
+    private struct Falha: LocalizedError {
+        let errorDescription: String?
+        init(_ texto: String) { errorDescription = texto }
+    }
+
+    static let chavePublica = "LCaS0i+wYoATGbWFz7LleT8UsoZtQ8bAZT/6IuFx+AY="
+
+    static var endereco: URL? {
+        (Bundle.main.object(forInfoDictionaryKey: "CorujaAtualizacoes") as? String).flatMap(URL.init(string:))
+    }
+
+    static var buildAtual: Int { Int(Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "") ?? 0 }
+
+    /// Tudo fora da fila principal; `fim` é chamado de uma fila qualquer.
+    static func procurar(_ fim: @escaping (Resultado) -> Void) {
+        guard let endereco else { return fim(.falhou("Este build não tem endereço de atualização.")) }
+        let pedido = URLRequest(url: endereco, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 30)
+        URLSession.shared.dataTask(with: pedido) { dados, resposta, _ in
+            guard (resposta as? HTTPURLResponse)?.statusCode == 200, let dados,
+                  let m = try? JSONDecoder().decode(Manifesto.self, from: dados)
+            else { return fim(.falhou("Não consegui ver se tem versão nova. Tento de novo amanhã.")) }
+            guard m.build > buildAtual else { return fim(.emDia) }
+            URLSession.shared.dataTask(with: m.zip) { zip, resposta, _ in
+                guard (resposta as? HTTPURLResponse)?.statusCode == 200, let zip
+                else { return fim(.falhou("Não consegui baixar a versão \(m.versao).")) }
+                guard assinaturaValida(zip, m.assinatura)
+                else { return fim(.falhou("A versão \(m.versao) veio com assinatura inválida. Não instalei.")) }
+                do {
+                    try instalar(zip, build: m.build)
+                    fim(.instalou(m.versao))
+                } catch {
+                    fim(.falhou("Baixei a versão \(m.versao), mas não consegui instalar: \(error.localizedDescription)"))
+                }
+            }.resume()
+        }.resume()
+    }
+
+    static func assinaturaValida(_ dados: Data, _ assinatura: String, chave: String = chavePublica) -> Bool {
+        guard let bruta = Data(base64Encoded: chave), let publica = try? Curve25519.Signing.PublicKey(rawRepresentation: bruta),
+              let a = Data(base64Encoded: assinatura) else { return false }
+        return publica.isValidSignature(a, for: dados)
+    }
+
+    private static func instalar(_ zip: Data, build: Int) throws {
+        let fm = FileManager.default
+        let pasta = fm.temporaryDirectory.appendingPathComponent("coruja-\(UUID().uuidString)")
+        try fm.createDirectory(at: pasta, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: pasta) }
+        let arquivo = pasta.appendingPathComponent("nova.zip")
+        try zip.write(to: arquivo)
+        guard Shell.rodar("/usr/bin/ditto", ["-x", "-k", arquivo.path, pasta.path]).ok,
+              let nova = try fm.contentsOfDirectory(at: pasta, includingPropertiesForKeys: nil).first(where: { $0.pathExtension == "app" }),
+              let info = NSDictionary(contentsOf: nova.appendingPathComponent("Contents/Info.plist")),
+              info["CFBundleIdentifier"] as? String == Bundle.main.bundleIdentifier,
+              Int(info["CFBundleVersion"] as? String ?? "") == build
+        else { throw Falha("o pacote baixado não é uma Coruja válida") }
+        Shell.rodar("/usr/bin/xattr", ["-dr", "com.apple.quarantine", nova.path])
+        _ = try fm.replaceItemAt(Bundle.main.bundleURL, withItemAt: nova)
+    }
+
+    /// Abre a versão nova assim que esta terminar de sair.
+    @MainActor static func reabrir() {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/bin/sh")
+        p.arguments = ["-c", "sleep 1; /usr/bin/open \"$0\"", Bundle.main.bundlePath]
+        try? p.run()
+        NSApp.terminate(nil)
+    }
+}
+
+/// Ferramentas de quem publica: criar a chave e assinar o .zip. A chave privada entra e sai pelo
+/// stdin/stdout, pra nunca aparecer em argumento de linha de comando.
+enum Chave {
+    static func nova() { print(Curve25519.Signing.PrivateKey().rawRepresentation.base64EncodedString()) }
+
+    private static func lerPrivada() -> Curve25519.Signing.PrivateKey? {
+        guard let linha = readLine(), let bruta = Data(base64Encoded: linha.trimmingCharacters(in: .whitespaces)) else { return nil }
+        return try? Curve25519.Signing.PrivateKey(rawRepresentation: bruta)
+    }
+
+    static func publica() -> Int32 {
+        guard let k = lerPrivada() else { return 1 }
+        print(k.publicKey.rawRepresentation.base64EncodedString())
+        return 0
+    }
+
+    static func assinar(_ caminho: String) -> Int32 {
+        guard let k = lerPrivada(), let dados = FileManager.default.contents(atPath: caminho),
+              let assinatura = try? k.signature(for: dados) else { return 1 }
+        print(assinatura.base64EncodedString())
+        return 0
+    }
+}
+
 enum Aviso {
     static func mandar(_ titulo: String, _ corpo: String) {
         let centro = UNUserNotificationCenter.current()
@@ -722,6 +1056,19 @@ enum Fmt {
 
     static func hora(_ d: Date) -> String { d.formatted(date: .omitted, time: .shortened) }
 
+    static func bytes(_ b: Double) -> String { // "451 GB" em vez de "451,21 GB"
+        b >= 100e9 ? "\(Int((b / 1e9).rounded())) GB" : ByteCountFormatter.string(fromByteCount: Int64(b), countStyle: .file)
+    }
+
+    static func taxa(_ b: Double) -> String { b < 1024 ? "0 KB/s" : bytes(b) + "/s" }
+
+    /// "11,2 de 16 GB", em GB de 1024 como o Monitor de Atividade.
+    static func memoria(_ usada: Double?, de total: Double) -> String {
+        guard let usada else { return "…" }
+        let gb = 1_073_741_824.0
+        return "\((usada / gb).formatted(.number.precision(.fractionLength(1)))) de \(Int((total / gb).rounded())) GB"
+    }
+
     static func quando(_ d: Date) -> String {
         let cal = Calendar.current
         if cal.isDateInToday(d) { return "hoje \(hora(d))" }
@@ -742,8 +1089,12 @@ struct Painel: View {
             if let erro = c.erro {
                 Text(erro).font(.system(size: 11)).foregroundStyle(.red).fixedSize(horizontal: false, vertical: true)
             }
+            if let info = c.info {
+                Text(info).font(.system(size: 11)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            }
             VStack(spacing: 4) { ForEach(Modo.allCases) { linha($0) } }
             situacao
+            maquina
             Divider()
             opcoes
             if !c.diario.isEmpty {
@@ -759,7 +1110,10 @@ struct Painel: View {
 
     private var cabecalho: some View {
         HStack(spacing: 12) {
-            Image(nsImage: Desenho.cabecalho(olhosAbertos: c.acordada && !c.piscando))
+            TimelineView(.periodic(from: .now, by: 0.15)) { agora in // pisca a cada 4,5 s
+                let piscando = agora.date.timeIntervalSinceReferenceDate.truncatingRemainder(dividingBy: 4.5) < 0.15
+                Image(nsImage: Desenho.cabecalho(olhosAbertos: c.acordada && !piscando))
+            }
                 .frame(width: 46, height: 46)
                 .overlay(alignment: .topTrailing) {
                     if !c.acordada {
@@ -768,16 +1122,8 @@ struct Painel: View {
                     }
                 }
                 .foregroundStyle(.secondary)
-                .task { // pisca de vez em quando
-                    while !Task.isCancelled {
-                        try? await Task.sleep(for: .seconds(Double.random(in: 2.5...5.5)))
-                        c.piscando = true
-                        try? await Task.sleep(for: .milliseconds(140))
-                        c.piscando = false
-                    }
-                }
             VStack(alignment: .leading, spacing: 3) {
-                Text("CORUJA SBRLOGIC · V1").font(.system(size: 9.5, weight: .semibold)).tracking(0.8).foregroundStyle(.tertiary)
+                Text("CORUJA SBRLOGIC · V\(Coruja.versao)").font(.system(size: 9.5, weight: .semibold)).tracking(0.8).foregroundStyle(.tertiary)
                 Text(c.titulo).font(.system(size: 15, weight: .bold))
                 Text(c.frase).font(.system(size: 12)).foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -882,10 +1228,42 @@ struct Painel: View {
                 chip(l.naTomada ? "Tomada · \(b)%" : "Bateria \(b)%",
                      l.naTomada ? "powerplug.fill" : Coruja.iconeBateria(b), cor: corBateria(b))
             }
-            chip(Coruja.textoCalor(l.calor), iconeCalor(l.calor), cor: corCalor(l.calor))
-            if l.monitorExterno { chip("Monitor", "display") }
-            if l.tampaFechada { chip("Tampa fechada", "laptopcomputer") }
-            if c.cafezinho { chip("Cafezinho", "cup.and.saucer.fill") }
+            chip(Coruja.textoCalor(l.calor) + (c.uso.temperatura.map { " · \(Int($0.rounded()))°C" } ?? ""),
+                 iconeCalor(l.calor), cor: corCalor(l.calor))
+        }
+    }
+
+    /// Mini Monitor de Atividade: quatro linhas, barras que vão do verde ao vermelho com a carga.
+    private var maquina: some View {
+        let u = c.uso
+        return VStack(alignment: .leading, spacing: 5) {
+            Text("MÁQUINA AGORA").font(.system(size: 10, weight: .semibold)).foregroundStyle(.secondary)
+            medida("CPU", "cpu", fracao: u.cpu, u.cpu.map { "\(Int(($0 * 100).rounded()))%" } ?? "…")
+            medida("Memória", "memorychip", fracao: u.memoriaUsada.map { $0 / u.memoriaTotal },
+                   Fmt.memoria(u.memoriaUsada, de: u.memoriaTotal))
+            medida("Disco", "internaldrive", fracao: u.discoLivre.flatMap { l in u.discoTotal.map { 1 - l / $0 } },
+                   u.discoLivre.map { Fmt.bytes($0) + " livres" } ?? "…")
+                .help("Lendo \(Fmt.taxa(u.discoLe)) · gravando \(Fmt.taxa(u.discoGrava))")
+            medida("Rede", "network", "↓ \(Fmt.taxa(u.redeDesce))   ↑ \(Fmt.taxa(u.redeSobe))")
+        }
+    }
+
+    private func medida(_ titulo: String, _ icone: String, fracao: Double? = nil, _ valor: String) -> some View {
+        HStack(spacing: 8) {
+            Image(systemName: icone).font(.system(size: 11)).foregroundStyle(.secondary).frame(width: 16)
+            Text(titulo).font(.system(size: 11.5)).frame(width: 56, alignment: .leading)
+            if let f = fracao.map({ min(1, max(0, $0)) }) {
+                GeometryReader { g in
+                    ZStack(alignment: .leading) {
+                        Capsule().fill(Color.primary.opacity(0.08))
+                        Capsule().fill(Color(hue: 0.33 * (1 - f), saturation: 0.75, brightness: 0.85))
+                            .frame(width: max(4, g.size.width * f))
+                    }
+                }
+                .frame(width: 92, height: 5)
+            }
+            Spacer(minLength: 4)
+            Text(valor).font(.system(size: 11, weight: .medium)).monospacedDigit().foregroundStyle(.secondary).lineLimit(1)
         }
     }
 
@@ -905,24 +1283,25 @@ struct Painel: View {
     }
 
     private func iconeCalor(_ t: ProcessInfo.ThermalState) -> String {
-        switch t {
+        guard #available(macOS 13.0, *) else { return "thermometer" } // os de nível só existem do 13 em diante
+        return switch t {
         case .nominal: "thermometer.low"
         case .fair: "thermometer.medium"
         default: "thermometer.high"
         }
     }
 
-    private func chip(_ texto: String, _ icone: String, cor: Color? = nil) -> some View {
+    private func chip(_ texto: String, _ icone: String, cor: Color) -> some View {
         Label {
             Text(texto)
         } icon: {
-            Image(systemName: icone).foregroundStyle(cor ?? Color.secondary)
+            Image(systemName: icone).foregroundStyle(cor)
         }
         .font(.system(size: 10.5, weight: .medium))
         .lineLimit(1)
         .padding(.horizontal, 7)
         .padding(.vertical, 3)
-        .background(Capsule().fill((cor ?? Color.primary).opacity(cor == nil ? 0.07 : 0.18)))
+        .background(Capsule().fill(cor.opacity(0.18)))
     }
 
     private var opcoes: some View {
@@ -932,7 +1311,7 @@ struct Painel: View {
             opcao("Cafezinho: a tela não apaga sozinha", "cup.and.saucer.fill", $c.cafezinho)
             opcao("Dormir se o Mac esquentar demais", "flame.fill", $c.guardaCalor)
             HStack {
-                rotulo("Dormir se a bateria chegar a \(c.bateriaMin)%", "battery.25percent")
+                rotulo("Dormir se a bateria chegar a \(c.bateriaMin)%", "battery.25")
                 Spacer()
                 Stepper("", value: $c.bateriaMin, in: 5...50, step: 5).labelsHidden()
             }
@@ -974,7 +1353,10 @@ struct Painel: View {
             Button { c.apagarTela() } label: { Label("Apagar tela", systemImage: "display") }
             Spacer()
             Menu {
-                Toggle("Abrir no login", isOn: Binding(get: { c.abreNoLogin }, set: { c.abreNoLogin = $0 }))
+                if #available(macOS 13.0, *) {
+                    Toggle("Abrir no login", isOn: Binding(get: { c.abreNoLogin }, set: { c.abreNoLogin = $0 }))
+                }
+                Button("Procurar atualização") { c.procurarAtualizacao(manual: true) }
                 if c.autorizado { Button("Remover autorização do sistema") { c.desautorizar() } }
                 Divider()
                 Button(c.autorizado ? "Sair (o Mac volta a dormir ao fechar)" : "Sair") { NSApp.terminate(nil) }
@@ -1227,6 +1609,28 @@ enum Teste {
         confere(Proc.nomeAmigavel("/opt/homebrew/bin/ffmpeg -i a.mov b.mp4") == "ffmpeg", "binário direto vira o nome dele")
         confere(Proc.vivo(getpid()) && !Proc.vivo(99_999_999), "sabe se um pid está vivo")
 
+        print("Ícones")
+        let simbolos = Modo.allCases.map(\.icone) + [
+            "battery.100", "battery.75", "battery.50", "battery.25", "battery.0", "powerplug.fill", "thermometer",
+            "thermometer.low", "thermometer.medium", "thermometer.high", "display", "cup.and.saucer.fill",
+            "lock.fill", "speaker.wave.2.fill", "flame.fill", "key.fill", "checkmark.circle.fill", "moon.fill", "ellipsis.circle",
+            "cpu", "memorychip", "internaldrive", "network",
+        ]
+        let faltando = simbolos.filter { NSImage(systemSymbolName: $0, accessibilityDescription: nil) == nil }
+        confere(faltando.isEmpty, "todos os ícones existem neste macOS" + (faltando.isEmpty ? "" : ", faltam: \(faltando)"))
+
+        print("Atualização")
+        let k = Curve25519.Signing.PrivateKey()
+        let pacote = Data("coruja".utf8)
+        let assinatura = (try? k.signature(for: pacote))?.base64EncodedString() ?? ""
+        let publica = k.publicKey.rawRepresentation.base64EncodedString()
+        confere(Atualizacao.assinaturaValida(pacote, assinatura, chave: publica), "assinatura certa passa")
+        confere(!Atualizacao.assinaturaValida(Data("corujo".utf8), assinatura, chave: publica), "arquivo adulterado é recusado")
+        confere(!Atualizacao.assinaturaValida(pacote, assinatura), "assinatura de outra chave é recusada")
+        confere(Data(base64Encoded: Atualizacao.chavePublica)
+            .flatMap { try? Curve25519.Signing.PublicKey(rawRepresentation: $0) } != nil, "chave pública embutida é válida")
+        print("  endereço: \(Atualizacao.endereco?.absoluteString ?? "nenhum")   build atual: \(Atualizacao.buildAtual)")
+
         print("Som")
         let wav = Som.wav()
         confere(NSSound(data: wav) != nil, "piado vira um WAV que o macOS toca (\(wav.count / 1024) KB)")
@@ -1243,6 +1647,12 @@ enum Teste {
         print("  energia: \(l.naTomada ? "tomada" : "bateria") \(l.bateria.map { "\($0)%" } ?? "")   calor: \(Coruja.textoCalor(l.calor))   monitor externo: \(l.monitorExterno)")
         print("  trava de tela disponível: \(Tela.travaDisponivel)   autorização instalada: \(Permissao.instalada)")
         confere(l.sonoDesligado == pmset, "IORegistry bate com o pmset -g")
+        _ = Monitor.ler()
+        Thread.sleep(forTimeInterval: 1)
+        let u = Monitor.ler()
+        print("  CPU: \(u.cpu.map { "\(Int(($0 * 100).rounded()))%" } ?? "?")   memória: \(Fmt.memoria(u.memoriaUsada, de: u.memoriaTotal))   disco: \(u.discoLivre.map { Fmt.bytes($0) } ?? "?") livres")
+        print("  rede: ↓ \(Fmt.taxa(u.redeDesce)) ↑ \(Fmt.taxa(u.redeSobe))   disco: lendo \(Fmt.taxa(u.discoLe)), gravando \(Fmt.taxa(u.discoGrava))   temperatura: \(u.temperatura.map { "\(Int($0.rounded()))°C" } ?? "indisponível")")
+        confere(u.cpu != nil && u.memoriaUsada != nil && u.discoLivre != nil, "mini monitor lê CPU, memória e disco")
         print(falhas == 0 ? "Tudo certo." : "\(falhas) falha(s).")
         return falhas
     }
