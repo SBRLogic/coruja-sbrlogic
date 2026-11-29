@@ -27,6 +27,11 @@ enum Entrada {
         if args.contains("--chave-nova") { Chave.nova(); return } // só pra quem publica (ver build.sh)
         if args.contains("--chave-publica") { exit(Chave.publica()) }
         if args.count > 2, args[1] == "--assinar" { exit(Chave.assinar(args[2])) }
+        if args.count > 2, args[1] == "--ler-licenca" { // confere uma licença com a chave pública embutida
+            guard let l = Licenca.ler(args[2]) else { print("invalida"); exit(1) }
+            print("valida=\(l.valida) email=\(l.email) ate=\(Fmt.data(l.ate))")
+            exit(l.valida ? 0 : 1)
+        }
         if args.count > 3, args[1] == "--emitir-licenca" { // chave privada das licenças pelo stdin
             exit(Licenca.emitirPelaLinhaDeComando(email: args[2], dias: Int(args[3]) ?? 30))
         }
@@ -284,6 +289,12 @@ final class Coruja: ObservableObject {
     @Published private(set) var windows: [String: Bool] = [:]
     @Published private(set) var avisoWindows: String?
     var pro: Bool { licenca?.valida ?? false }
+    // Pix do Pro (a conversa com o servidor fica em Janela.swift)
+    @Published var emailPix = ""
+    @Published var pix: CobrancaPix?
+    @Published var pixStatus: String?
+    var pixVigia: Timer?
+    private var lembreteRenovacaoEm = Date.distantPast
 
     private let ud = UserDefaults.standard
     private var relogio: Timer?
@@ -442,10 +453,27 @@ final class Coruja: ObservableObject {
             erroLicenca = "Essa chave venceu em \(Fmt.data(l.ate))."
             return
         }
-        ud.set(token, forKey: "licenca")
-        licenca = l
+        instalarLicenca(token)
         erroLicenca = nil
         chaveDigitada = ""
+    }
+
+    /// Guarda e passa a usar a licença, se ela conferir e estiver no prazo (vem da chave colada ou do Pix pago).
+    @discardableResult
+    func instalarLicenca(_ token: String) -> Bool {
+        guard let l = Licenca.ler(token), l.valida else { return false }
+        ud.set(token, forKey: "licenca")
+        licenca = l
+        return true
+    }
+
+    /// Faltando 3 dias ou menos pro Pro vencer, avisa uma vez por dia.
+    private func lembrarRenovacao() {
+        guard let l = licenca, l.valida, Date().timeIntervalSince(lembreteRenovacaoEm) > 86_400 else { return }
+        let dias = Int(ceil(l.ate.timeIntervalSinceNow / 86_400))
+        guard dias <= 3 else { return }
+        lembreteRenovacaoEm = Date()
+        Aviso.mandar("Seu Pro vence em \(dias) dia\(dias == 1 ? "" : "s")", "Renove com Pix: clique na coruja > ⤢ > Meu plano.")
     }
 
     func lerAjustesWindows() {
@@ -654,6 +682,7 @@ final class Coruja: ObservableObject {
         cuidarDaPoucaEnergia()
         lerDiscos()
         if painelAberto, gastoesAbertos { medirGastos() }
+        lembrarRenovacao()
         if Date().timeIntervalSince(ultimaAnotacao) >= 15 * 60 { // histórico da bateria: anota pra todo mundo, o gráfico é do Pro
             ultimaAnotacao = Date()
             Historico.anotar(leitura, uso)
@@ -2326,6 +2355,7 @@ enum Previa {
         for (nome, aparencia) in [("claro", NSAppearance.Name.aqua), ("escuro", NSAppearance.Name.darkAqua)] {
             foto(Painel(c: Coruja.shared), aparencia, "\(pasta)/painel-\(nome).png")
             foto(TelaCheia(c: Coruja.shared).frame(width: 1120, height: 780), aparencia, "\(pasta)/janela-\(nome).png")
+            foto(Planos(c: Coruja.shared), aparencia, "\(pasta)/planos-\(nome).png")
         }
     }
 

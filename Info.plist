@@ -26,6 +26,8 @@
 	<true/>
 	<key>NSHighResolutionCapable</key>
 	<true/>
+	<key>CorujaServidor</key>
+	<string>https://southamerica-east1-coruja-sbrlogic.cloudfunctions.net</string>
 	<key>CorujaAtualizacoes</key>
 	<string>https://github.com/SBRLogic/coruja-sbrlogic/releases/latest/download/coruja.json</string>
 </dict>

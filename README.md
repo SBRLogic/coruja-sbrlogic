@@ -108,7 +108,7 @@ O botão ⤢ no canto do painel abre a **Coruja completa**: uma janela, que vai 
 - **Ajustes "Vim do Windows":** rolar igual ao Windows, tocar pra clicar, F1 a F12 como teclas normais, mostrar a extensão dos arquivos e prints numa pasta Capturas.
 - **E-mails principais e Agenda do dia**, do Outlook: chegam numa próxima versão.
 
-O Pro vai ser uma assinatura mensal no Pix. Enquanto o pagamento não fica pronto, ele destrava com uma chave de licença.
+O Pro custa **R$ 14,90 por mês, no Pix**, direto na janela: a coruja mostra o QR code, você paga no app do banco e ela destrava sozinha quando o Pix cai. Faltando poucos dias pra vencer, ela avisa pra renovar. A licença também pode ser ativada colando uma chave.
 
 ## Como instalar (passo a passo)
 
