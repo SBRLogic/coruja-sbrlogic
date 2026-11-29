@@ -27,6 +27,9 @@ enum Entrada {
         if args.contains("--chave-nova") { Chave.nova(); return } // só pra quem publica (ver build.sh)
         if args.contains("--chave-publica") { exit(Chave.publica()) }
         if args.count > 2, args[1] == "--assinar" { exit(Chave.assinar(args[2])) }
+        if args.count > 3, args[1] == "--emitir-licenca" { // chave privada das licenças pelo stdin
+            exit(Licenca.emitirPelaLinhaDeComando(email: args[2], dias: Int(args[3]) ?? 30))
+        }
         if args.count > 3, args[1] == "--conferir" {
             exit(Atualizacao.assinaturaValida(FileManager.default.contents(atPath: args[2]) ?? Data(), args[3]) ? 0 : 1)
         }
@@ -71,6 +74,7 @@ final class Delegado: NSObject, NSApplicationDelegate {
         }
 
         Coruja.shared.ligarLoginNaPrimeiraVez()
+        NSApp.mainMenu = Self.menuPrincipal()
 
         // Procura versão nova 10 s depois de abrir e depois uma vez por dia.
         DispatchQueue.main.asyncAfter(deadline: .now() + 10) { principal { Coruja.shared.procurarAtualizacao(manual: false) } }
@@ -88,6 +92,44 @@ final class Delegado: NSObject, NSApplicationDelegate {
 
     func applicationWillTerminate(_ notification: Notification) {
         Coruja.shared.aoSair()
+    }
+
+    /// Menu do app, que só aparece com a janela grande aberta: ⌘W fecha, ⌃⌘F põe em tela cheia e copiar/colar funcionam.
+    /// ⌘Q fecha só a janela (a coruja continua na barra); sair de vez é o item "Sair da Coruja".
+    private static func menuPrincipal() -> NSMenu {
+        let principal = NSMenu()
+        func item(_ titulo: String, _ acao: Selector, _ tecla: String, _ mods: NSEvent.ModifierFlags = .command) -> NSMenuItem {
+            let i = NSMenuItem(title: titulo, action: acao, keyEquivalent: tecla)
+            i.keyEquivalentModifierMask = mods
+            return i
+        }
+        func submenu(_ titulo: String, _ itens: [NSMenuItem]) {
+            let pai = NSMenuItem(title: titulo, action: nil, keyEquivalent: "")
+            let menu = NSMenu(title: titulo)
+            itens.forEach(menu.addItem)
+            pai.submenu = menu
+            principal.addItem(pai)
+        }
+        submenu("Coruja SBRLogic", [
+            item("Sobre a Coruja SBRLogic", #selector(NSApplication.orderFrontStandardAboutPanel(_:)), ""),
+            .separator(),
+            item("Fechar a janela (a coruja continua na barra)", #selector(NSWindow.performClose(_:)), "q"),
+            item("Sair da Coruja", #selector(NSApplication.terminate(_:)), ""),
+        ])
+        submenu("Editar", [
+            item("Desfazer", Selector(("undo:")), "z"),
+            .separator(),
+            item("Recortar", #selector(NSText.cut(_:)), "x"),
+            item("Copiar", #selector(NSText.copy(_:)), "c"),
+            item("Colar", #selector(NSText.paste(_:)), "v"),
+            item("Selecionar tudo", #selector(NSText.selectAll(_:)), "a"),
+        ])
+        submenu("Janela", [
+            item("Fechar", #selector(NSWindow.performClose(_:)), "w"),
+            item("Minimizar", #selector(NSWindow.performMiniaturize(_:)), "m"),
+            item("Tela cheia", #selector(NSWindow.toggleFullScreen(_:)), "f", [.control, .command]),
+        ])
+        return principal
     }
 
     private func atualizar() {
@@ -233,6 +275,16 @@ final class Coruja: ObservableObject {
     @Published var escolhendo = false
     @Published var ajustesAbertos = false
 
+    // Pro
+    @Published private(set) var licenca: Licenca?
+    @Published var planosAbertos = false
+    @Published var chaveDigitada = ""
+    @Published private(set) var erroLicenca: String?
+    @Published var historico: [Historico.Ponto] = []
+    @Published private(set) var windows: [String: Bool] = [:]
+    @Published private(set) var avisoWindows: String?
+    var pro: Bool { licenca?.valida ?? false }
+
     private let ud = UserDefaults.standard
     private var relogio: Timer?
     private var ultimaTentativa: (valor: Bool, quando: Date)?
@@ -246,6 +298,7 @@ final class Coruja: ObservableObject {
     private var lpmTentouEm = Date.distantPast
     private var reaplicarPoucaEnergia = false
     private var medindoGastos = false
+    private var ultimaAnotacao = Date.distantPast
     private var atividade: NSObjectProtocol?
 
     init() {
@@ -266,6 +319,7 @@ final class Coruja: ObservableObject {
         cafezinho = ud.bool(forKey: "cafe") // o didSet já liga o cafezinho se estava ligado
         avisosBateria = ud.bool(forKey: "avisosBateria")
         // Vale o que está no sistema (pode ter mudado nos Ajustes); "abaixo de 20%" só a coruja conhece.
+        if let token = ud.string(forKey: "licenca") { licenca = Licenca.ler(token) }
         let lpmDoSistema = PoucaEnergia.doSistema(Shell.rodar("/usr/bin/pmset", ["-g", "custom"]).saida)
         poucaEnergia = ud.string(forKey: "poucaEnergia") == PoucaEnergia.abaixo20.rawValue && lpmDoSistema == .nunca
             ? .abaixo20 : lpmDoSistema
@@ -373,6 +427,44 @@ final class Coruja: ObservableObject {
     func apagarTela() { Shell.rodar("/usr/bin/pmset", ["displaysleepnow"]) }
 
     func travarJa() { Tela.travar() }
+
+    func abrirJanela() { Janela.shared.abrir() }
+
+    // MARK: Pro
+
+    func ativarLicenca() {
+        let token = chaveDigitada.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let l = Licenca.ler(token) else {
+            erroLicenca = "Essa chave não confere. Veja se copiou ela inteira."
+            return
+        }
+        guard l.valida else {
+            erroLicenca = "Essa chave venceu em \(Fmt.data(l.ate))."
+            return
+        }
+        ud.set(token, forKey: "licenca")
+        licenca = l
+        erroLicenca = nil
+        chaveDigitada = ""
+    }
+
+    func lerAjustesWindows() {
+        var w: [String: Bool] = [:]
+        for a in VimDoWindows.lista { w[a.id] = VimDoWindows.ler(a.id) }
+        windows = w
+    }
+
+    func mudarAjusteWindows(_ a: AjusteWindows, _ ligar: Bool) {
+        guard pro else {
+            planosAbertos = true
+            return
+        }
+        VimDoWindows.gravar(a.id, ligar)
+        windows[a.id] = VimDoWindows.ler(a.id)
+        avisoWindows = a.precisaSair
+            ? "Pronto. \"\(a.titulo)\" passa a valer depois que você sair e entrar de novo na sua conta (menu da Apple > Encerrar Sessão)."
+            : nil
+    }
 
     // MARK: Modo Pouca Energia
 
@@ -562,6 +654,10 @@ final class Coruja: ObservableObject {
         cuidarDaPoucaEnergia()
         lerDiscos()
         if painelAberto, gastoesAbertos { medirGastos() }
+        if Date().timeIntervalSince(ultimaAnotacao) >= 15 * 60 { // histórico da bateria: anota pra todo mundo, o gráfico é do Pro
+            ultimaAnotacao = Date()
+            Historico.anotar(leitura, uso)
+        }
         if leitura.tampaFechada != ultimaTampa { tampaMudou(fechada: leitura.tampaFechada) }
         if let s = segurarAte, s > Date() { return } // acabou de mandar dormir: não atrapalha
 
@@ -1416,6 +1512,8 @@ enum Fmt {
 
     static func hora(_ d: Date) -> String { d.formatted(date: .omitted, time: .shortened) }
 
+    static func data(_ d: Date) -> String { d.formatted(date: .abbreviated, time: .omitted) }
+
     static func bytes(_ b: Double) -> String { // "451 GB" em vez de "451,21 GB"
         b >= 100e9 ? "\(Int((b / 1e9).rounded())) GB" : ByteCountFormatter.string(fromByteCount: Int64(b), countStyle: .file)
     }
@@ -1441,6 +1539,7 @@ enum Fmt {
 
 struct Painel: View {
     @ObservedObject var c: Coruja
+    var naJanela = false // dentro da janela grande não precisa do botão de expandir
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -1471,7 +1570,7 @@ struct Painel: View {
     }
 
     private var cabecalho: some View {
-        HStack(spacing: 12) {
+        HStack(alignment: .top, spacing: 12) {
             TimelineView(.periodic(from: .now, by: 0.15)) { agora in // pisca a cada 4,5 s
                 let piscando = agora.date.timeIntervalSinceReferenceDate.truncatingRemainder(dividingBy: 4.5) < 0.15
                 Image(nsImage: Desenho.cabecalho(olhosAbertos: c.acordada && !piscando))
@@ -1489,6 +1588,12 @@ struct Painel: View {
                 Text(c.titulo).font(.system(size: 15, weight: .bold))
                 Text(c.frase).font(.system(size: 12)).foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
+            }
+            if !naJanela {
+                Spacer(minLength: 0)
+                Button { c.abrirJanela() } label: { Image(systemName: "arrow.up.left.and.arrow.down.right") }
+                    .buttonStyle(.borderless)
+                    .help("Abrir a Coruja completa, numa janela grande")
             }
         }
     }
@@ -1839,6 +1944,7 @@ struct Painel: View {
             .help(c.cafezinho ? "Cafezinho ligado: a tela não apaga sozinha" : "Cafezinho: não deixar a tela apagar sozinha")
             Spacer()
             Menu {
+                Button("Abrir a Coruja completa") { c.abrirJanela() }
                 Button("Apagar a tela") { c.apagarTela() }
                 Button("Procurar atualização") { c.procurarAtualizacao(manual: true) }
                 if c.autorizado { Button("Remover autorização do sistema") { c.desautorizar() } }
@@ -2100,6 +2206,8 @@ enum Teste {
             "lock.fill", "speaker.wave.2.fill", "flame.fill", "key.fill", "checkmark.circle.fill", "moon.fill", "ellipsis.circle",
             "cpu", "memorychip", "internaldrive", "network", "cup.and.saucer", "bell.badge.fill", "battery.100",
             "arrow.triangle.2.circlepath", "exclamationmark.triangle.fill", "leaf.fill", "eject.fill", "power",
+            "envelope.fill", "calendar", "chart.line.uptrend.xyaxis", "laptopcomputer", "sparkles", "qrcode",
+            "checkmark.seal.fill", "arrow.up.left.and.arrow.down.right", "checkmark",
         ]
         let faltando = simbolos.filter { NSImage(systemSymbolName: $0, accessibilityDescription: nil) == nil }
         confere(faltando.isEmpty, "todos os ícones existem neste macOS" + (faltando.isEmpty ? "" : ", faltam: \(faltando)"))
@@ -2150,6 +2258,26 @@ enum Teste {
             .flatMap { try? Curve25519.Signing.PublicKey(rawRepresentation: $0) } != nil, "chave pública embutida é válida")
         print("  endereço: \(Atualizacao.endereco?.absoluteString ?? "nenhum")   build atual: \(Atualizacao.buildAtual)")
 
+        print("Pro")
+        let kl = Curve25519.Signing.PrivateKey()
+        let pubL = kl.publicKey.rawRepresentation.base64EncodedString()
+        let tk = Licenca.emitir(email: "teste@sbrlogic", dias: 30, com: kl) ?? ""
+        confere(Licenca.ler(tk, chave: pubL)?.valida == true, "licença assinada destrava o Pro")
+        confere(Licenca.ler(tk.replacingOccurrences(of: ".", with: "x."), chave: pubL) == nil, "licença adulterada é recusada")
+        confere(Licenca.ler(tk) == nil, "licença de outra chave é recusada")
+        confere(Licenca.ler(Licenca.emitir(email: "x", dias: -1, com: kl) ?? "", chave: pubL)?.valida == false, "licença vencida não destrava")
+        confere(Data(base64Encoded: Licenca.chavePublica).flatMap { try? Curve25519.Signing.PublicKey(rawRepresentation: $0) } != nil,
+                "chave pública das licenças é válida")
+        var lt = Leitura()
+        lt.bateria = 64
+        var ut = Uso()
+        ut.capacidadeBateria = 96.5
+        ut.tempBateria = 33
+        let ln = Historico.linha(lt, ut, em: Date(timeIntervalSince1970: 1_800_000_000)) ?? ""
+        let pt = Historico.ponto(Substring(ln.trimmingCharacters(in: .newlines)))
+        confere(pt?.carga == 64 && pt?.saude == 96.5 && pt?.temp == 33 && pt?.tomada == true, "histórico grava e lê a mesma coisa")
+        print("  vim do windows agora: " + VimDoWindows.lista.map { "\($0.id)=\(VimDoWindows.ler($0.id) ? "sim" : "não")" }.joined(separator: " "))
+
         print("Som")
         let wav = Som.wav()
         confere(NSSound(data: wav) != nil, "piado vira um WAV que o macOS toca (\(wav.count / 1024) KB)")
@@ -2193,17 +2321,24 @@ enum Previa {
         _ = Coruja.shared
         Thread.sleep(forTimeInterval: 1.5) // CPU e rede precisam de duas medidas pra virar número
         Coruja.shared.tick()
+        Coruja.shared.historico = Historico.ler(dias: 7)
+        Coruja.shared.lerAjustesWindows()
         for (nome, aparencia) in [("claro", NSAppearance.Name.aqua), ("escuro", NSAppearance.Name.darkAqua)] {
-            let v = NSHostingView(rootView: Painel(c: Coruja.shared).background(Color(nsColor: .windowBackgroundColor)))
-            v.appearance = NSAppearance(named: aparencia)
-            v.frame = NSRect(origin: .zero, size: v.fittingSize)
-            let janela = NSWindow(contentRect: v.frame, styleMask: .borderless, backing: .buffered, defer: false)
-            janela.contentView = v
-            v.layoutSubtreeIfNeeded()
-            v.display()
-            guard let rep = v.bitmapImageRepForCachingDisplay(in: v.bounds) else { continue }
-            v.cacheDisplay(in: v.bounds, to: rep)
-            try? rep.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: "\(pasta)/painel-\(nome).png"))
+            foto(Painel(c: Coruja.shared), aparencia, "\(pasta)/painel-\(nome).png")
+            foto(TelaCheia(c: Coruja.shared).frame(width: 1120, height: 780), aparencia, "\(pasta)/janela-\(nome).png")
         }
+    }
+
+    @MainActor private static func foto<V: View>(_ conteudo: V, _ aparencia: NSAppearance.Name, _ arquivo: String) {
+        let v = NSHostingView(rootView: conteudo.background(Color(nsColor: .windowBackgroundColor)))
+        v.appearance = NSAppearance(named: aparencia)
+        v.frame = NSRect(origin: .zero, size: v.fittingSize)
+        let janela = NSWindow(contentRect: v.frame, styleMask: .borderless, backing: .buffered, defer: false)
+        janela.contentView = v
+        v.layoutSubtreeIfNeeded()
+        v.display()
+        guard let rep = v.bitmapImageRepForCachingDisplay(in: v.bounds) else { return }
+        v.cacheDisplay(in: v.bounds, to: rep)
+        try? rep.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: arquivo))
     }
 }

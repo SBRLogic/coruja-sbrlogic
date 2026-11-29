@@ -93,6 +93,23 @@ O aviso aparece no painel e vira notificação, no máximo uma a cada 6 horas de
 - **Diário da tampa:** quanto tempo ela ficou fechada, quanto de bateria foi e se o Mac dormiu.
 - **Atualiza sozinha:** quando sai uma versão nova, a coruja baixa, troca e reabre. Você não precisa fazer nada.
 
+### A janela grande e o Pro
+
+O botão ⤢ no canto do painel abre a **Coruja completa**: uma janela, que vai pra tela cheia, com o painel de sempre e os recursos do **Pro**.
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/janela-escuro.png">
+    <img src="docs/janela-claro.png" width="760" alt="Janela grande da Coruja: o painel de sempre e os cartões do Pro">
+  </picture>
+</p>
+
+- **Histórico da bateria:** gráfico de carga e temperatura dos últimos 7 dias. A coruja anota a bateria a cada 15 minutos, no seu Mac, desde que você instala.
+- **Ajustes "Vim do Windows":** rolar igual ao Windows, tocar pra clicar, F1 a F12 como teclas normais, mostrar a extensão dos arquivos e prints numa pasta Capturas.
+- **E-mails principais e Agenda do dia**, do Outlook: chegam numa próxima versão.
+
+O Pro vai ser uma assinatura mensal no Pix. Enquanto o pagamento não fica pronto, ele destrava com uma chave de licença.
+
 ## Como instalar (passo a passo)
 
 1. **Baixe** o arquivo [Coruja-SBRLogic.dmg](https://github.com/SBRLogic/coruja-sbrlogic/releases/latest/download/Coruja-SBRLogic.dmg). Ele vai pra pasta Downloads.
@@ -172,7 +189,7 @@ sudo pmset -a disablesleep 0
 
 ## Pra quem quer olhar o código
 
-A Coruja é um arquivo Swift só ([Coruja.swift](Coruja.swift)), sem bibliotecas de terceiros. Não precisa de Xcode: bastam as ferramentas de linha de comando da Apple (`xcode-select --install`).
+A Coruja são dois arquivos Swift, sem bibliotecas de terceiros: [Coruja.swift](Coruja.swift) (a coruja da barra e o painel) e [Janela.swift](Janela.swift) (a janela grande, o Pro e as licenças). Não precisa de Xcode: bastam as ferramentas de linha de comando da Apple (`xcode-select --install`).
 
 ```bash
 ./build.sh            # compila em build/
@@ -194,7 +211,13 @@ Por dentro:
 1. Suba `CFBundleShortVersionString` e `CFBundleVersion` no `Info.plist`.
 2. Rode `./build.sh publicar "o que mudou"`.
 
-A chave privada fica no Keychain de quem publica (item `coruja-sbrlogic`). Guarde um backup dela num gerenciador de senhas: sem ela, nenhuma versão nova é aceita por quem já instalou.
+Licenças do Pro são um JSON assinado com outra chave Ed25519, separada da de atualização (item `coruja-sbrlogic-licencas` no Keychain), porque é ela que vai morar no servidor do Pix. Pra emitir uma licença na mão:
+
+```bash
+security find-generic-password -s coruja-sbrlogic-licencas -a assinatura -w | "build/Coruja SBRLogic.app/Contents/MacOS/Coruja" --emitir-licenca pessoa@exemplo.com 30
+```
+
+A chave privada de atualização fica no Keychain de quem publica (item `coruja-sbrlogic`). Guarde um backup dela num gerenciador de senhas: sem ela, nenhuma versão nova é aceita por quem já instalou.
 
 ## Direitos
 
