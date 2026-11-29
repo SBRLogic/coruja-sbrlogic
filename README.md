@@ -133,6 +133,14 @@ Nos MacBooks com o "entalhe" da câmera no meio da tela, quando há muitos ícon
 </details>
 
 <details>
+<summary><b>Dá pra tirar a coruja (e os outros ícones) da barra de cima?</b></summary>
+
+Dá. Clique na coruja > **Ajustes** e desligue **Mostrar a coruja na barra de cima**: ela passa a morar no Dock, como um app comum, e tudo fica na janela grande. Pra voltar, abra a janela pelo Dock e ligue de novo.
+
+Os ícones dos outros apps quem esconde é o próprio macOS, e a coruja leva você direto lá em **Ajustes > Esconder ícones de outros apps…**. No macOS 26 em diante é **Barra de Menus > Permitir na Barra de Menus**, com uma chave por app; na mesma tela dá pra esconder a barra inteira, que só aparece quando você leva o mouse lá em cima. Do 13 ao 15 abre a Central de Controle, onde saem os ícones do sistema (Wi-Fi, Bluetooth, som).
+</details>
+
+<details>
 <summary><b>Por que ela pede a minha senha? É seguro?</b></summary>
 
 O macOS só deixa mudar o que acontece ao fechar a tampa com permissão de administrador. A coruja cria uma regra que libera, pro seu usuário, só os comandos do `pmset` que ela usa: os de sono da tampa (`disablesleep`) e os de Modo Pouca Energia (`lowpowermode`). Nada além disso. Dá pra remover quando quiser em **⋯ > Remover autorização do sistema**. E o código está todo aqui, aberto, pra qualquer um conferir.

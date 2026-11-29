@@ -33,7 +33,8 @@ final class Janela: NSObject, NSWindowDelegate {
     }
 
     func windowWillClose(_ notification: Notification) {
-        NSApp.setActivationPolicy(.accessory) // fechou a janela: volta a ser só a coruja na barra
+        // fechou a janela: volta a ser só a coruja na barra. Sem a coruja na barra, fica no Dock pra dar pra voltar.
+        if Coruja.shared.naBarra { NSApp.setActivationPolicy(.accessory) }
     }
 }
 

@@ -72,6 +72,7 @@ final class Delegado: NSObject, NSApplicationDelegate {
         item.button?.target = self
         item.button?.action = #selector(alternar)
         self.item = item
+        mostrarNaBarra(Coruja.shared.naBarra) // sempre aplica: o macOS lembra sozinho que o item estava escondido
         atualizar()
         observador = Coruja.shared.objectWillChange.sink { [weak self] _ in
             // o objectWillChange chega antes da mudança: atualiza na próxima volta
@@ -99,8 +100,22 @@ final class Delegado: NSObject, NSApplicationDelegate {
         Coruja.shared.aoSair()
     }
 
+    /// Clicou no ícone do Dock ou abriu o app de novo pelo Finder ou Spotlight: mostra a janela grande.
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        Coruja.shared.abrirJanela()
+        return false
+    }
+
+    /// Sem a coruja na barra, vira app comum: ícone no Dock, ⌘Tab e janela grande (a Janela não tira do Dock ao fechar).
+    private func mostrarNaBarra(_ sim: Bool) {
+        guard !sim else { item?.isVisible = true; return }
+        popover.performClose(nil) // fecha antes de sumir com o item em que o popover se apoia
+        item?.isVisible = false
+        Coruja.shared.abrirJanela()
+    }
+
     /// Menu do app, que só aparece com a janela grande aberta: ⌘W fecha, ⌃⌘F põe em tela cheia e copiar/colar funcionam.
-    /// ⌘Q fecha só a janela (a coruja continua na barra); sair de vez é o item "Sair da Coruja".
+    /// ⌘Q fecha só a janela (a coruja continua ligada); sair de vez é o item "Sair da Coruja".
     private static func menuPrincipal() -> NSMenu {
         let principal = NSMenu()
         func item(_ titulo: String, _ acao: Selector, _ tecla: String, _ mods: NSEvent.ModifierFlags = .command) -> NSMenuItem {
@@ -118,7 +133,7 @@ final class Delegado: NSObject, NSApplicationDelegate {
         submenu("Coruja SBRLogic", [
             item("Sobre a Coruja SBRLogic", #selector(NSApplication.orderFrontStandardAboutPanel(_:)), ""),
             .separator(),
-            item("Fechar a janela (a coruja continua na barra)", #selector(NSWindow.performClose(_:)), "q"),
+            item("Fechar a janela (a coruja continua ligada)", #selector(NSWindow.performClose(_:)), "q"),
             item("Sair da Coruja", #selector(NSApplication.terminate(_:)), ""),
         ])
         submenu("Editar", [
@@ -139,6 +154,7 @@ final class Delegado: NSObject, NSApplicationDelegate {
 
     private func atualizar() {
         item?.button?.image = Desenho.barra(acordada: Coruja.shared.acordada)
+        if item?.isVisible != Coruja.shared.naBarra { mostrarNaBarra(Coruja.shared.naBarra) }
         if popover.isShown { ajustarTamanho() }
     }
 
@@ -264,6 +280,8 @@ final class Coruja: ObservableObject {
 
     @Published var travarAoFechar = true { didSet { ud.set(travarAoFechar, forKey: "travar") } }
     @Published var piar = true { didSet { ud.set(piar, forKey: "piar") } }
+    /// Desligado, a coruja sai da barra de cima e vira app de Dock: tudo pela janela grande.
+    @Published var naBarra = true { didSet { ud.set(naBarra, forKey: "naBarra") } }
     @Published var guardaCalor = true { didSet { ud.set(guardaCalor, forKey: "calor"); tick() } }
     @Published var bateriaMin = 15 { didSet { ud.set(bateriaMin, forKey: "bateriaMin"); tick() } }
     @Published var cafezinho = false { didSet { ud.set(cafezinho, forKey: "cafe"); cafe() } }
@@ -313,7 +331,7 @@ final class Coruja: ObservableObject {
     private var atividade: NSObjectProtocol?
 
     init() {
-        ud.register(defaults: ["travar": true, "piar": true, "calor": true, "bateriaMin": 15, "avisosBateria": true])
+        ud.register(defaults: ["travar": true, "piar": true, "calor": true, "bateriaMin": 15, "avisosBateria": true, "naBarra": true])
         leitura = Sensor.ler()
         ultimaTampa = leitura.tampaFechada
         autorizado = Permissao.instalada
@@ -325,6 +343,7 @@ final class Coruja: ObservableObject {
         }
         travarAoFechar = ud.bool(forKey: "travar")
         piar = ud.bool(forKey: "piar")
+        naBarra = ud.bool(forKey: "naBarra")
         guardaCalor = ud.bool(forKey: "calor")
         bateriaMin = ud.integer(forKey: "bateriaMin")
         cafezinho = ud.bool(forKey: "cafe") // o didSet já liga o cafezinho se estava ligado
@@ -440,6 +459,14 @@ final class Coruja: ObservableObject {
     func travarJa() { Tela.travar() }
 
     func abrirJanela() { Janela.shared.abrir() }
+
+    /// Os ícones dos outros apps quem esconde é o próprio macOS: do 26 em diante, Barra de Menus > Permitir na Barra
+    /// de Menus (uma chave por app, e lá também dá pra esconder a barra inteira); no 13 ao 15, Central de Controle.
+    func abrirAjustesDaBarra() {
+        let painel: String
+        if #available(macOS 13.0, *) { painel = "com.apple.ControlCenter-Settings.extension" } else { painel = "com.apple.preference.dock" }
+        if let url = URL(string: "x-apple.systempreferences:\(painel)") { NSWorkspace.shared.open(url) }
+    }
 
     // MARK: Pro
 
@@ -1913,6 +1940,9 @@ struct Painel: View {
                 opcao("Travar a tela ao fechar acordado", "lock.fill", $c.travarAoFechar)
                 opcao("Piar ao fechar acordado (hu-hu)", "speaker.wave.2.fill", $c.piar)
                 opcao("Abrir junto com o Mac", "power", Binding(get: { c.abreNoLogin }, set: { c.abreNoLogin = $0 }))
+                opcao("Mostrar a coruja na barra de cima", "menubar.rectangle", $c.naBarra)
+                Button { c.abrirAjustesDaBarra() } label: { rotulo("Esconder ícones de outros apps…", "eye.slash") }
+                    .buttonStyle(.plain)
                 opcao("Avisar o que pode viciar a bateria", "bell.badge.fill", $c.avisosBateria)
                 opcao("Dormir se o Mac esquentar demais", "flame.fill", $c.guardaCalor)
                 HStack {
@@ -2352,6 +2382,7 @@ enum Previa {
         Coruja.shared.tick()
         Coruja.shared.historico = Historico.ler(dias: 7)
         Coruja.shared.lerAjustesWindows()
+        Coruja.shared.ajustesAbertos = true // a prévia mostra os ajustes abertos
         for (nome, aparencia) in [("claro", NSAppearance.Name.aqua), ("escuro", NSAppearance.Name.darkAqua)] {
             foto(Painel(c: Coruja.shared), aparencia, "\(pasta)/painel-\(nome).png")
             foto(TelaCheia(c: Coruja.shared).frame(width: 1120, height: 780), aparencia, "\(pasta)/janela-\(nome).png")
