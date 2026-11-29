@@ -2,33 +2,37 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-	<key>CFBundleName</key>
-	<string>Coruja SBRLogic</string>
 	<key>CFBundleDisplayName</key>
 	<string>Coruja SBRLogic</string>
-	<key>CFBundleIdentifier</key>
-	<string>local.coruja.app</string>
 	<key>CFBundleExecutable</key>
 	<string>Coruja</string>
+	<key>CFBundleIconFile</key>
+	<string>Coruja</string>
+	<key>CFBundleIdentifier</key>
+	<string>local.coruja.app</string>
+	<key>CFBundleName</key>
+	<string>Coruja SBRLogic</string>
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
 	<string>1.7</string>
 	<key>CFBundleVersion</key>
 	<string>8</string>
-	<key>NSHumanReadableCopyright</key>
-	<string>© 2026 SBRLogic</string>
-	<key>CFBundleIconFile</key>
-	<string>Coruja</string>
+	<key>CorujaAtualizacoes</key>
+	<string>https://github.com/SBRLogic/coruja-sbrlogic/releases/latest/download/coruja.json</string>
+	<key>CorujaGmail</key>
+	<string>176578640110-rrq3nl3en55f4fncumhpe59mt0b0ov9o.apps.googleusercontent.com</string>
+	<key>CorujaOutlook</key>
+	<string>baebab0a-ed1b-4f08-a3d4-98a13c2e938c</string>
+	<key>CorujaServidor</key>
+	<string>https://coruja.sbrlogic.com.br</string>
 	<key>LSMinimumSystemVersion</key>
 	<string>12.0</string>
 	<key>LSUIElement</key>
 	<true/>
 	<key>NSHighResolutionCapable</key>
 	<true/>
-	<key>CorujaServidor</key>
-	<string>https://coruja.sbrlogic.com.br</string>
-	<key>CorujaAtualizacoes</key>
-	<string>https://github.com/SBRLogic/coruja-sbrlogic/releases/latest/download/coruja.json</string>
+	<key>NSHumanReadableCopyright</key>
+	<string>© 2026 SBRLogic</string>
 </dict>
 </plist>

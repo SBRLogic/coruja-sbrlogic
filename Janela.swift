@@ -2,8 +2,10 @@
 // (E-mails, Agenda, Histórico da bateria e ajustes "Vim do Windows").
 
 import AppKit
+import AuthenticationServices
 import CoreLocation
 import CryptoKit
+import Security
 import SwiftUI
 
 // MARK: - A janela
@@ -66,12 +68,8 @@ struct TelaCheia: View {
                 VStack(spacing: 16) {
                     Cartao(c: c, id: "tempo", titulo: "Tempo", icone: "cloud.sun.fill", cresce: false) { CartaoTempo(m: Mural.shared) }
                     Cartao(c: c, id: "noticias", titulo: "Notícias", icone: "newspaper.fill") { CartaoNoticias(m: Mural.shared) }
-                    Cartao(c: c, id: "emails", titulo: "E-mails principais", icone: "envelope.fill") {
-                        EmBreve(texto: "Conecte o seu Outlook e veja aqui só os e-mails não lidos que importam, com atalho pra abrir.")
-                    }
-                    Cartao(c: c, id: "agenda", titulo: "Agenda do dia", icone: "calendar") {
-                        EmBreve(texto: "Seus compromissos de hoje e o próximo, puxados do Outlook.")
-                    }
+                    Cartao(c: c, id: "emails", titulo: "E-mails principais", icone: "envelope.fill") { CartaoEmails(contas: Contas.shared) }
+                    Cartao(c: c, id: "agenda", titulo: "Agenda do dia", icone: "calendar") { CartaoAgenda(contas: Contas.shared) }
                 }
                 .frame(maxHeight: .infinity, alignment: .top)
                 VStack(spacing: 16) {
@@ -165,29 +163,6 @@ struct Cartao<Conteudo: View>: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: cresce ? .infinity : nil)
-    }
-}
-
-/// Lugar guardado pra um recurso que ainda vai chegar (sem dado de mentira: só o esqueleto).
-struct EmBreve: View {
-    let texto: String
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 9) {
-            ForEach(0..<4, id: \.self) { i in
-                HStack(spacing: 8) {
-                    Circle().fill(Color.primary.opacity(0.12)).frame(width: 22, height: 22)
-                    VStack(alignment: .leading, spacing: 4) {
-                        RoundedRectangle(cornerRadius: 3).fill(Color.primary.opacity(0.14)).frame(width: CGFloat(150 - i * 16), height: 8)
-                        RoundedRectangle(cornerRadius: 3).fill(Color.primary.opacity(0.08)).frame(width: CGFloat(210 - i * 12), height: 7)
-                    }
-                }
-            }
-            Spacer(minLength: 6)
-            Label("Chega na próxima versão", systemImage: "sparkles").font(.system(size: 11.5, weight: .semibold))
-            Text(texto).font(.system(size: 11.5)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-        }
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
     }
 }
 
@@ -421,7 +396,7 @@ final class Mural: ObservableObject {
     var temCidade: Bool { ud.string(forKey: "tempoCidade") != nil }
 
     private init() {
-        minimizados = Set(ud.stringArray(forKey: "minimizados") ?? ["emails", "agenda"]) // os que ainda não chegaram
+        minimizados = Set(ud.stringArray(forKey: "minimizados") ?? [])
         tema = ud.string(forKey: "noticiasTema") ?? Noticias.temas[0].nome
         lugar = ud.string(forKey: "noticiasLugar") ?? ""
     }
@@ -438,6 +413,7 @@ final class Mural: ObservableObject {
         guard Coruja.shared.pro else { return }
         if Date().timeIntervalSince(noticiasEm) > 1800 { buscarNoticias() }
         if Date().timeIntervalSince(tempoEm) > 1800 { buscarTempo() }
+        Contas.shared.atualizar()
     }
 
     func mudouLugar() {
@@ -851,6 +827,582 @@ struct CartaoTempo: View {
     }
 }
 
+// MARK: - E-mails e agenda: Outlook e Gmail
+
+// A coruja fala direto com a Microsoft e o Google, do próprio Mac: nada passa pelo servidor da SBRLogic.
+// O login é na página deles (OAuth com PKCE, sem senha no app). A chave que renova o acesso fica no Keychain.
+
+enum Provedor: String, CaseIterable, Identifiable {
+    case outlook, gmail
+
+    var id: String { rawValue }
+    var nome: String { self == .outlook ? "Outlook" : "Gmail" }
+    var cor: Color { self == .outlook ? Color(red: 0.0, green: 0.47, blue: 0.83) : Color(red: 0.86, green: 0.27, blue: 0.22) }
+    /// ID público do app no Info.plist (não é senha). Sem ele, o botão de conectar não aparece.
+    var cliente: String? { Bundle.main.object(forInfoDictionaryKey: self == .outlook ? "CorujaOutlook" : "CorujaGmail") as? String }
+    var autorizar: String {
+        self == .outlook ? "https://login.microsoftonline.com/common/oauth2/v2.0/authorize" : "https://accounts.google.com/o/oauth2/v2/auth"
+    }
+    var token: URL {
+        URL(string: self == .outlook ? "https://login.microsoftonline.com/common/oauth2/v2.0/token" : "https://oauth2.googleapis.com/token")!
+    }
+    var escopos: String {
+        self == .outlook ? "offline_access User.Read Mail.Read Calendars.Read"
+            : "https://www.googleapis.com/auth/gmail.readonly https://www.googleapis.com/auth/calendar.readonly"
+    }
+    /// O Google só volta pro app pelo ID do cliente ao contrário; a Microsoft, pelo endereço cadastrado no Entra.
+    var esquema: String {
+        self == .outlook ? "coruja-sbrlogic"
+            : "com.googleusercontent.apps." + (cliente ?? "").replacingOccurrences(of: ".apps.googleusercontent.com", with: "")
+    }
+    var retorno: String { self == .outlook ? "coruja-sbrlogic://auth" : esquema + ":/oauth2redirect" }
+}
+
+struct Email: Identifiable {
+    let id: String
+    let provedor: Provedor
+    let de: String
+    let assunto: String
+    let data: Date
+    let link: URL?
+}
+
+struct Evento: Identifiable {
+    let id: String
+    let provedor: Provedor
+    let titulo: String
+    let inicio: Date
+    let fim: Date
+    let diaTodo: Bool
+    let lugar: String?
+    let link: URL?
+}
+
+/// A chave que renova o acesso de cada conta, no Keychain do Mac.
+enum Cofre {
+    private static func busca(_ conta: String) -> [String: Any] {
+        [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: "local.coruja.app.contas", kSecAttrAccount as String: conta]
+    }
+
+    static func ler(_ conta: String) -> String? {
+        var q = busca(conta)
+        q[kSecReturnData as String] = true
+        q[kSecMatchLimit as String] = kSecMatchLimitOne
+        var r: AnyObject?
+        guard SecItemCopyMatching(q as CFDictionary, &r) == errSecSuccess, let d = r as? Data else { return nil }
+        return String(data: d, encoding: .utf8)
+    }
+
+    static func gravar(_ valor: String?, _ conta: String) {
+        guard let valor else { SecItemDelete(busca(conta) as CFDictionary); return }
+        let dados: [String: Any] = [kSecValueData as String: Data(valor.utf8)]
+        if SecItemUpdate(busca(conta) as CFDictionary, dados as CFDictionary) == errSecItemNotFound {
+            SecItemAdd(busca(conta).merging(dados) { $1 } as CFDictionary, nil)
+        }
+    }
+}
+
+/// As contas ligadas e o que veio delas. Só busca com Pro; ao abrir a janela, no máximo a cada 2 minutos.
+@MainActor
+final class Contas: NSObject, ObservableObject, ASWebAuthenticationPresentationContextProviding {
+    static let shared = Contas()
+    private let ud = UserDefaults.standard
+    private var acessos: [Provedor: (token: String, ate: Date)] = [:]
+    private var sessao: ASWebAuthenticationSession?
+    private var lidoEm = Date.distantPast
+
+    @Published private(set) var contas: [Provedor: String] = [:] // o e-mail de cada conta ligada
+    @Published private(set) var aviso: String?
+    @Published private(set) var conectando: Provedor?
+    @Published private var caixas: [Provedor: [Email]] = [:] // nil: ainda carregando
+    @Published private var agendas: [Provedor: [Evento]] = [:]
+
+    var emails: [Email] { caixas.values.flatMap { $0 }.sorted { $0.data > $1.data } }
+    var eventos: [Evento] { agendas.values.flatMap { $0 }.sorted { $0.inicio < $1.inicio } }
+    var carregandoEmails: Bool { contas.keys.contains { caixas[$0] == nil } }
+    var carregandoAgenda: Bool { contas.keys.contains { agendas[$0] == nil } }
+
+    private override init() {
+        super.init()
+        for p in Provedor.allCases { contas[p] = ud.string(forKey: "conta.\(p.rawValue)") }
+    }
+
+    /// Abre o login da Microsoft ou do Google numa janela do sistema; volta com um código que vira o acesso.
+    func conectar(_ p: Provedor) {
+        guard let cliente = p.cliente, sessao == nil else { return }
+        let verificador = Contas.aleatorio()
+        let estado = Contas.aleatorio()
+        var u = URLComponents(string: p.autorizar)!
+        u.queryItems = [
+            URLQueryItem(name: "client_id", value: cliente),
+            URLQueryItem(name: "response_type", value: "code"),
+            URLQueryItem(name: "redirect_uri", value: p.retorno),
+            URLQueryItem(name: "scope", value: p.escopos),
+            URLQueryItem(name: "code_challenge", value: Contas.base64url(Data(SHA256.hash(data: Data(verificador.utf8))))),
+            URLQueryItem(name: "code_challenge_method", value: "S256"),
+            URLQueryItem(name: "state", value: estado),
+            URLQueryItem(name: "prompt", value: "select_account"),
+        ]
+        guard let url = u.url else { return }
+        let s = ASWebAuthenticationSession(url: url, callbackURLScheme: p.esquema) { volta, erro in
+            DispatchQueue.main.async {
+                principal { Contas.shared.voltou(p, volta, erro, estado: estado, verificador: verificador) }
+            }
+        }
+        s.presentationContextProvider = self
+        sessao = s
+        conectando = p
+        aviso = nil
+        if !s.start() {
+            sessao = nil
+            conectando = nil
+            aviso = "Não consegui abrir o login agora."
+        }
+    }
+
+    nonisolated func presentationAnchor(for session: ASWebAuthenticationSession) -> ASPresentationAnchor {
+        var janela: NSWindow?
+        principal { janela = NSApp.keyWindow ?? NSApp.windows.first { $0.isVisible } }
+        return janela ?? ASPresentationAnchor()
+    }
+
+    func desconectar(_ p: Provedor) { esquecer(p, aviso: nil) }
+
+    /// Busca de novo os e-mails e a agenda das contas ligadas.
+    func atualizar(forcar: Bool = false) {
+        guard Coruja.shared.pro, !contas.isEmpty, forcar || Date().timeIntervalSince(lidoEm) > 120 else { return }
+        lidoEm = Date()
+        aviso = nil
+        for p in contas.keys {
+            if p == .outlook { emailsOutlook() } else { emailsGmail() }
+            agenda(p)
+        }
+    }
+
+    private func voltou(_ p: Provedor, _ volta: URL?, _ erro: Error?, estado: String, verificador: String) {
+        sessao = nil
+        let itens = volta.flatMap { URLComponents(url: $0, resolvingAgainstBaseURL: false)?.queryItems } ?? []
+        func valor(_ nome: String) -> String? { itens.first { $0.name == nome }?.value }
+        guard erro == nil, valor("state") == estado, let codigo = valor("code") else {
+            conectando = nil
+            if (erro as? ASWebAuthenticationSessionError)?.code == .canceledLogin { return } // fechou a janela do login
+            aviso = "O \(p.nome) não liberou a conexão" + (valor("error_description").map { ": " + String($0.prefix(160)) } ?? ".")
+            return
+        }
+        pedirToken(p, ["grant_type": "authorization_code", "code": codigo, "redirect_uri": p.retorno, "code_verifier": verificador]) { ok, _ in
+            let c = Contas.shared
+            guard ok else {
+                c.conectando = nil
+                c.aviso = "Não consegui terminar a conexão com o \(p.nome). Tente de novo."
+                return
+            }
+            let perfil = p == .outlook ? "https://graph.microsoft.com/v1.0/me?$select=mail,userPrincipalName"
+                : "https://gmail.googleapis.com/gmail/v1/users/me/profile"
+            c.pegar(p, perfil) { j in
+                let c = Contas.shared
+                let email = j?["mail"] as? String ?? j?["userPrincipalName"] as? String ?? j?["emailAddress"] as? String ?? p.nome
+                c.conectando = nil
+                c.contas[p] = email
+                c.ud.set(email, forKey: "conta.\(p.rawValue)")
+                c.atualizar(forcar: true)
+            }
+        }
+    }
+
+    /// Troca o código do login, ou a chave de renovação, por um acesso de uma hora. Guarda a chave nova quando vem.
+    private func pedirToken(_ p: Provedor, _ campos: [String: String], pronto: @escaping @MainActor (Bool, Bool) -> Void) {
+        var corpo = campos
+        corpo["client_id"] = p.cliente ?? ""
+        if p == .outlook { corpo["scope"] = p.escopos }
+        var pedido = URLRequest(url: p.token, timeoutInterval: 20)
+        pedido.httpMethod = "POST"
+        pedido.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
+        pedido.httpBody = Contas.formulario(corpo)
+        URLSession.shared.dataTask(with: pedido) { dados, resposta, _ in
+            let status = (resposta as? HTTPURLResponse)?.statusCode ?? 0
+            let j = (dados.flatMap { try? JSONSerialization.jsonObject(with: $0) }) as? [String: Any] ?? [:]
+            DispatchQueue.main.async {
+                principal {
+                    guard status == 200, let acesso = j["access_token"] as? String else {
+                        return pronto(false, status == 400 || status == 401) // 400: a chave venceu ou foi revogada
+                    }
+                    let segundos = (j["expires_in"] as? NSNumber)?.doubleValue ?? 3600
+                    Contas.shared.acessos[p] = (acesso, Date().addingTimeInterval(segundos - 60))
+                    if let chave = j["refresh_token"] as? String { Cofre.gravar(chave, p.rawValue) }
+                    pronto(true, false)
+                }
+            }
+        }.resume()
+    }
+
+    /// Acesso válido: o da memória ou um novo, renovado com a chave do Keychain.
+    private func comAcesso(_ p: Provedor, _ uso: @escaping @MainActor (String?) -> Void) {
+        if let a = acessos[p], a.ate > Date() { return uso(a.token) }
+        guard contas[p] != nil else { return uso(nil) }
+        guard let chave = Cofre.ler(p.rawValue) else {
+            esquecer(p, aviso: "Perdi a conexão com o \(p.nome). Conecte de novo.")
+            return uso(nil)
+        }
+        pedirToken(p, ["grant_type": "refresh_token", "refresh_token": chave]) { ok, recusado in
+            if recusado { Contas.shared.esquecer(p, aviso: "A conexão com o \(p.nome) venceu. Conecte de novo.") }
+            uso(ok ? Contas.shared.acessos[p]?.token : nil)
+        }
+    }
+
+    /// GET com o acesso da conta: devolve o JSON, ou nil se falhar.
+    private func pegar(_ p: Provedor, _ endereco: String, _ fim: @escaping @MainActor ([String: Any]?) -> Void) {
+        comAcesso(p) { acesso in
+            guard let acesso, let url = URL(string: endereco) else { return fim(nil) }
+            var pedido = URLRequest(url: url, timeoutInterval: 20)
+            pedido.setValue("Bearer \(acesso)", forHTTPHeaderField: "Authorization")
+            URLSession.shared.dataTask(with: pedido) { dados, resposta, _ in
+                let ok = (resposta as? HTTPURLResponse)?.statusCode == 200
+                let j = ok ? (dados.flatMap { try? JSONSerialization.jsonObject(with: $0) }) as? [String: Any] : nil
+                DispatchQueue.main.async { principal { fim(j) } }
+            }.resume()
+        }
+    }
+
+    private func esquecer(_ p: Provedor, aviso texto: String?) {
+        Cofre.gravar(nil, p.rawValue)
+        acessos[p] = nil
+        contas[p] = nil
+        caixas[p] = nil
+        agendas[p] = nil
+        ud.removeObject(forKey: "conta.\(p.rawValue)")
+        if let texto { aviso = texto }
+    }
+
+    private func falhou(_ p: Provedor, caixa: Bool) {
+        lidoEm = .distantPast // tenta de novo na próxima vez que abrir a janela
+        guard contas[p] != nil else { return }
+        if caixa { caixas[p] = caixas[p] ?? [] } else { agendas[p] = agendas[p] ?? [] }
+        if aviso == nil { aviso = "Não consegui falar com o \(p.nome) agora. Tento de novo quando você abrir a janela." }
+    }
+
+    /// Não lidos da caixa Destaques (se a conta não tiver Destaques, todos os não lidos da caixa de entrada).
+    private func emailsOutlook(destaques: Bool = true) {
+        var filtro = "receivedDateTime ge 2000-01-01T00:00:00Z and isRead eq false" // o Graph pede o campo do $orderby no $filter
+        if destaques { filtro += " and inferenceClassification eq 'focused'" }
+        let url = Contas.endereco("https://graph.microsoft.com/v1.0/me/mailFolders/inbox/messages", [
+            ("$top", "10"), ("$select", "subject,from,receivedDateTime,webLink"), ("$filter", filtro), ("$orderby", "receivedDateTime desc"),
+        ])
+        pegar(.outlook, url) { j in
+            let c = Contas.shared
+            guard let lista = j?["value"] as? [[String: Any]] else {
+                return destaques && c.contas[.outlook] != nil ? c.emailsOutlook(destaques: false) : c.falhou(.outlook, caixa: true)
+            }
+            c.caixas[.outlook] = lista.map { m in
+                let de = (m["from"] as? [String: Any])?["emailAddress"] as? [String: Any]
+                return Email(id: m["id"] as? String ?? UUID().uuidString, provedor: .outlook,
+                             de: Contas.texto(de?["name"]) ?? Contas.texto(de?["address"]) ?? "",
+                             assunto: Contas.texto(m["subject"]) ?? "(sem assunto)",
+                             data: Contas.data(m["receivedDateTime"] as? String) ?? Date(),
+                             link: (m["webLink"] as? String).flatMap(URL.init(string:)))
+            }
+        }
+    }
+
+    /// Não lidos da aba Principal. A lista só traz os ids: cada e-mail vem num pedido (só cabeçalho).
+    private func emailsGmail() {
+        let base = "https://gmail.googleapis.com/gmail/v1/users/me/messages"
+        pegar(.gmail, Contas.endereco(base, [("q", "is:unread in:inbox category:primary"), ("maxResults", "10")])) { j in
+            let c = Contas.shared
+            guard let j else { return c.falhou(.gmail, caixa: true) }
+            let ids = (j["messages"] as? [[String: Any]] ?? []).compactMap { $0["id"] as? String }
+            guard !ids.isEmpty else { c.caixas[.gmail] = []; return }
+            var achados: [Email] = []
+            var faltam = ids.count
+            for id in ids {
+                let url = Contas.endereco(base + "/" + id, [("format", "metadata"), ("metadataHeaders", "From"), ("metadataHeaders", "Subject")])
+                c.pegar(.gmail, url) { m in
+                    if let m {
+                        let cabecalho = (m["payload"] as? [String: Any])?["headers"] as? [[String: Any]] ?? []
+                        func valor(_ nome: String) -> String? { cabecalho.first { ($0["name"] as? String)?.lowercased() == nome }?["value"] as? String }
+                        var link = URLComponents(string: "https://mail.google.com/mail/")!
+                        link.queryItems = [URLQueryItem(name: "authuser", value: Contas.shared.contas[.gmail] ?? "")]
+                        link.fragment = "all/" + (m["threadId"] as? String ?? id)
+                        achados.append(Email(id: id, provedor: .gmail, de: Contas.remetente(valor("from") ?? ""),
+                                             assunto: Contas.texto(valor("subject")) ?? "(sem assunto)",
+                                             data: Date(timeIntervalSince1970: (Double(m["internalDate"] as? String ?? "") ?? 0) / 1000),
+                                             link: link.url))
+                    }
+                    faltam -= 1
+                    if faltam == 0 { Contas.shared.caixas[.gmail] = achados }
+                }
+            }
+        }
+    }
+
+    /// Compromissos de hoje, do começo ao fim do dia no fuso do Mac.
+    private func agenda(_ p: Provedor) {
+        let inicio = Calendar.current.startOfDay(for: Date())
+        let fim = inicio.addingTimeInterval(86_400)
+        let (de, ate) = (Contas.iso.string(from: inicio), Contas.iso.string(from: fim))
+        if p == .outlook {
+            let url = Contas.endereco("https://graph.microsoft.com/v1.0/me/calendarView", [
+                ("startDateTime", de), ("endDateTime", ate), ("$orderby", "start/dateTime"), ("$top", "30"),
+                ("$select", "subject,start,end,isAllDay,isCancelled,location,webLink,onlineMeeting"),
+            ])
+            pegar(p, url) { j in
+                let c = Contas.shared
+                guard let lista = j?["value"] as? [[String: Any]] else { return c.falhou(p, caixa: false) }
+                c.agendas[p] = lista.compactMap { e in
+                    let diaTodo = e["isAllDay"] as? Bool ?? false
+                    guard (e["isCancelled"] as? Bool) != true, let ini = Contas.dataGraph(e["start"], diaTodo: diaTodo),
+                          let fi = Contas.dataGraph(e["end"], diaTodo: diaTodo) else { return nil }
+                    let reuniao = (e["onlineMeeting"] as? [String: Any])?["joinUrl"] as? String
+                    return Evento(id: e["id"] as? String ?? UUID().uuidString, provedor: p,
+                                  titulo: Contas.texto(e["subject"]) ?? "(sem título)", inicio: ini, fim: fi, diaTodo: diaTodo,
+                                  lugar: reuniao != nil ? "Reunião online" : Contas.texto((e["location"] as? [String: Any])?["displayName"]),
+                                  link: (reuniao ?? e["webLink"] as? String).flatMap(URL.init(string:)))
+                }
+            }
+        } else {
+            let url = Contas.endereco("https://www.googleapis.com/calendar/v3/calendars/primary/events", [
+                ("timeMin", de), ("timeMax", ate), ("singleEvents", "true"), ("orderBy", "startTime"), ("maxResults", "30"),
+            ])
+            pegar(p, url) { j in
+                let c = Contas.shared
+                guard let lista = j?["items"] as? [[String: Any]] else { return c.falhou(p, caixa: false) }
+                c.agendas[p] = lista.compactMap { e in
+                    guard let ini = Contas.dataGoogle(e["start"]), let fi = Contas.dataGoogle(e["end"]) else { return nil }
+                    let reuniao = e["hangoutLink"] as? String
+                    return Evento(id: e["id"] as? String ?? UUID().uuidString, provedor: p,
+                                  titulo: Contas.texto(e["summary"]) ?? "(sem título)", inicio: ini.data, fim: fi.data, diaTodo: ini.diaTodo,
+                                  lugar: reuniao != nil ? "Reunião online" : Contas.texto(e["location"]),
+                                  link: (reuniao ?? e["htmlLink"] as? String).flatMap(URL.init(string:)))
+                }
+            }
+        }
+    }
+
+    // Miudezas de OAuth e de datas
+
+    static func aleatorio() -> String {
+        var b = [UInt8](repeating: 0, count: 32)
+        _ = SecRandomCopyBytes(kSecRandomDefault, b.count, &b)
+        return base64url(Data(b))
+    }
+
+    static func base64url(_ d: Data) -> String {
+        d.base64EncodedString().replacingOccurrences(of: "+", with: "-").replacingOccurrences(of: "/", with: "_").replacingOccurrences(of: "=", with: "")
+    }
+
+    static func formulario(_ campos: [String: String]) -> Data {
+        let livre = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-._~")
+        return Data(campos.map { "\($0.key)=\($0.value.addingPercentEncoding(withAllowedCharacters: livre) ?? "")" }.joined(separator: "&").utf8)
+    }
+
+    static func endereco(_ base: String, _ parametros: [(String, String)]) -> String {
+        var u = URLComponents(string: base)!
+        u.queryItems = parametros.map { URLQueryItem(name: $0.0, value: $0.1) }
+        return u.url?.absoluteString ?? base
+    }
+
+    static func texto(_ v: Any?) -> String? {
+        guard let t = (v as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !t.isEmpty else { return nil }
+        return t
+    }
+
+    static let iso = ISO8601DateFormatter()
+    private static let isoFracao: ISO8601DateFormatter = {
+        let f = ISO8601DateFormatter()
+        f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return f
+    }()
+
+    static func data(_ t: String?) -> Date? { t.flatMap { iso.date(from: $0) ?? isoFracao.date(from: $0) } }
+
+    /// "2026-11-29" como meia-noite no fuso do Mac (compromisso de dia todo).
+    static func dia(_ t: String) -> Date? {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.dateFormat = "yyyy-MM-dd"
+        return f.date(from: String(t.prefix(10)))
+    }
+
+    /// O Graph manda {dateTime, timeZone} em UTC e sem o "Z"; dia todo vale pela data.
+    static func dataGraph(_ campo: Any?, diaTodo: Bool) -> Date? {
+        guard let t = (campo as? [String: Any])?["dateTime"] as? String, t.count >= 19 else { return nil }
+        return diaTodo ? dia(t) : iso.date(from: String(t.prefix(19)) + "Z")
+    }
+
+    /// O Google manda {dateTime} com fuso, ou {date} no dia todo.
+    static func dataGoogle(_ campo: Any?) -> (data: Date, diaTodo: Bool)? {
+        let c = campo as? [String: Any]
+        if let d = data(c?["dateTime"] as? String) { return (d, false) }
+        if let t = c?["date"] as? String, let d = dia(t) { return (d, true) }
+        return nil
+    }
+
+    /// "Fulano de Tal <fulano@x.com>" vira "Fulano de Tal".
+    static func remetente(_ de: String) -> String {
+        guard let i = de.firstIndex(of: "<") else { return de }
+        let nome = de[..<i].trimmingCharacters(in: CharacterSet.whitespaces.union(CharacterSet(charactersIn: "\"")))
+        return nome.isEmpty ? de[de.index(after: i)...].trimmingCharacters(in: CharacterSet(charactersIn: "> ")) : nome
+    }
+}
+
+/// Botões pra ligar as contas que faltam (só aparece quem tem ID no Info.plist).
+struct ConectarContas: View {
+    @ObservedObject var contas: Contas
+
+    var body: some View {
+        HStack(spacing: 6) {
+            ForEach(Provedor.allCases.filter { $0.cliente != nil && contas.contas[$0] == nil }) { p in
+                Button { contas.conectar(p) } label: {
+                    Label(contas.conectando == p ? "Abrindo o login…" : "Conectar \(p.nome)", systemImage: "person.crop.circle.badge.plus")
+                }
+                .disabled(contas.conectando != nil)
+            }
+        }
+        .controlSize(.small)
+    }
+}
+
+/// As contas ligadas (clique pra ver o e-mail ou desconectar), ligar a que falta e atualizar.
+struct RodapeContas: View {
+    @ObservedObject var contas: Contas
+
+    var body: some View {
+        HStack(spacing: 8) {
+            ForEach(Provedor.allCases.filter { contas.contas[$0] != nil }) { p in
+                Menu {
+                    Text(contas.contas[p] ?? "")
+                    Button("Desconectar o \(p.nome)") { contas.desconectar(p) }
+                } label: {
+                    Label(p.nome, systemImage: "checkmark.circle.fill")
+                }
+                .menuStyle(.borderlessButton)
+                .fixedSize()
+            }
+            Spacer()
+            ConectarContas(contas: contas)
+            Button { contas.atualizar(forcar: true) } label: { Image(systemName: "arrow.clockwise") }
+                .buttonStyle(.borderless)
+                .help("Atualizar")
+        }
+        .font(.system(size: 11))
+    }
+}
+
+/// Texto curto do cartão antes de ligar a primeira conta.
+struct SemConta: View {
+    @ObservedObject var contas: Contas
+    let texto: String
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 9) {
+            Text(texto).font(.system(size: 12)).fixedSize(horizontal: false, vertical: true)
+            ConectarContas(contas: contas)
+            if let aviso = contas.aviso {
+                Text(aviso).font(.system(size: 11)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            }
+            Text("O login é na página da Microsoft ou do Google. A Coruja só lê, e nada passa pelo servidor da SBRLogic.")
+                .font(.system(size: 10.5)).foregroundStyle(.tertiary).fixedSize(horizontal: false, vertical: true)
+        }
+        .frame(maxWidth: .infinity, alignment: .topLeading)
+    }
+}
+
+struct CartaoEmails: View {
+    @ObservedObject var contas: Contas
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 9) {
+            if contas.contas.isEmpty {
+                SemConta(contas: contas, texto: "Conecte seu Outlook ou seu Gmail e veja aqui os e-mails não lidos que importam: a caixa Destaques do Outlook e a Principal do Gmail.")
+            } else {
+                if let aviso = contas.aviso {
+                    Text(aviso).font(.system(size: 11)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                } else if contas.emails.isEmpty {
+                    Text(contas.carregandoEmails ? "Carregando os e-mails…" : "Nenhum e-mail não lido nos principais.")
+                        .font(.system(size: 11.5)).foregroundStyle(.secondary)
+                }
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 10) {
+                        ForEach(contas.emails.prefix(12)) { e in
+                            Button { if let l = e.link { NSWorkspace.shared.open(l) } } label: {
+                                HStack(alignment: .top, spacing: 8) {
+                                    Circle().fill(e.provedor.cor).frame(width: 7, height: 7).padding(.top, 5)
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(e.de).font(.system(size: 12, weight: .semibold)).lineLimit(1)
+                                        Text(e.assunto).font(.system(size: 11.5)).lineLimit(2).multilineTextAlignment(.leading)
+                                        Text([e.provedor.nome, Noticias.haQuanto(e.data)].compactMap { $0 }.joined(separator: " · "))
+                                            .font(.system(size: 10.5)).foregroundStyle(.secondary)
+                                    }
+                                }
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .help("Abrir no \(e.provedor.nome)")
+                        }
+                    }
+                }
+                RodapeContas(contas: contas)
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+    }
+}
+
+struct CartaoAgenda: View {
+    @ObservedObject var contas: Contas
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 9) {
+            if contas.contas.isEmpty {
+                SemConta(contas: contas, texto: "Conecte seu Outlook ou seu Gmail e veja aqui os compromissos de hoje, com o próximo em destaque e o link da reunião a um clique.")
+            } else {
+                let agora = Date()
+                let proximo = contas.eventos.first { !$0.diaTodo && $0.fim > agora }
+                if let aviso = contas.aviso {
+                    Text(aviso).font(.system(size: 11)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                } else if contas.eventos.isEmpty {
+                    Text(contas.carregandoAgenda ? "Carregando a agenda…" : "Nada na agenda hoje.")
+                        .font(.system(size: 11.5)).foregroundStyle(.secondary)
+                }
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 9) {
+                        ForEach(contas.eventos) { e in
+                            Button { if let l = e.link { NSWorkspace.shared.open(l) } } label: {
+                                HStack(alignment: .top, spacing: 8) {
+                                    RoundedRectangle(cornerRadius: 2).fill(e.provedor.cor).frame(width: 3)
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        HStack(spacing: 6) {
+                                            Text(e.diaTodo ? "Dia todo" : "\(Fmt.hora(e.inicio)) às \(Fmt.hora(e.fim))")
+                                                .font(.system(size: 11, weight: .semibold)).foregroundStyle(.secondary)
+                                            if e.id == proximo?.id {
+                                                Text(e.inicio <= agora ? "AGORA" : "PRÓXIMO").font(.system(size: 9, weight: .heavy))
+                                                    .padding(.horizontal, 5).padding(.vertical, 1)
+                                                    .background(Capsule().fill(Color.accentColor.opacity(0.2)))
+                                            }
+                                        }
+                                        Text(e.titulo).font(.system(size: 12, weight: .medium)).lineLimit(2).multilineTextAlignment(.leading)
+                                        if let lugar = e.lugar {
+                                            Text(lugar).font(.system(size: 10.5)).foregroundStyle(.secondary).lineLimit(1)
+                                        }
+                                    }
+                                }
+                                .fixedSize(horizontal: false, vertical: true)
+                                .opacity(!e.diaTodo && e.fim < agora ? 0.45 : 1) // já passou
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .help(e.lugar == "Reunião online" ? "Entrar na reunião" : "Abrir no \(e.provedor.nome)")
+                        }
+                    }
+                }
+                RodapeContas(contas: contas)
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+    }
+}
+
 // MARK: - Pagamento do Pro (Pix ou cartão)
 
 /// Um pagamento gerado pelo servidor da SBRLogic, esperando cair: Pix (QR code e copia-e-cola) ou cartão (link da Efí).
@@ -1034,7 +1586,7 @@ struct Planos: View {
                 ])
                 plano("Pro", "R$ \(Servidor.preco) por mês, no Pix ou no cartão", destaque: true, itens: [
                     "Tudo do Grátis", "Histórico da bateria", "Ajustes \"Vim do Windows\"", "Tempo e Notícias",
-                    "E-mails principais do Outlook (em breve)", "Agenda do dia (em breve)",
+                    "E-mails principais do Outlook e do Gmail", "Agenda do dia do Outlook e do Google",
                 ])
             }
             if let l = c.licenca {
