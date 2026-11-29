@@ -2383,6 +2383,8 @@ enum Previa {
         Coruja.shared.historico = Historico.ler(dias: 7)
         Coruja.shared.lerAjustesWindows()
         Coruja.shared.ajustesAbertos = true // a prévia mostra os ajustes abertos
+        Mural.shared.atualizar() // notícias e tempo de verdade (com Pro e internet)
+        RunLoop.main.run(until: Date().addingTimeInterval(6))
         for (nome, aparencia) in [("claro", NSAppearance.Name.aqua), ("escuro", NSAppearance.Name.darkAqua)] {
             foto(Painel(c: Coruja.shared), aparencia, "\(pasta)/painel-\(nome).png")
             foto(TelaCheia(c: Coruja.shared).frame(width: 1120, height: 780), aparencia, "\(pasta)/janela-\(nome).png")

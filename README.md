@@ -104,9 +104,13 @@ O botão ⤢ no canto do painel abre a **Coruja completa**: uma janela, que vai 
   </picture>
 </p>
 
+- **Tempo:** temperatura agora, chuva na próxima hora e previsão de 4 dias da cidade que você escolher. Os dados são do MET Norway, o instituto de meteorologia da Noruega.
+- **Notícias:** manchetes do Google Notícias por tema (Brasil, Mundo, Economia, Esportes, Tecnologia...) e, se quiser, só da sua cidade. Um clique abre a notícia no navegador.
 - **Histórico da bateria:** gráfico de carga e temperatura dos últimos 7 dias. A coruja anota a bateria a cada 15 minutos, no seu Mac, desde que você instala.
 - **Ajustes "Vim do Windows":** rolar igual ao Windows, tocar pra clicar, F1 a F12 como teclas normais, mostrar a extensão dos arquivos e prints numa pasta Capturas.
 - **E-mails principais e Agenda do dia**, do Outlook: chegam numa próxima versão.
+
+Cada cartão minimiza com um clique no título: fica só a faixa com o nome e os outros cartões da coluna ganham o espaço. Clicou de novo, ele abre. A coruja lembra quais você deixou minimizados.
 
 O Pro custa **R$ 14,90 por mês, no Pix ou no cartão**, direto na janela. No Pix, a coruja mostra o QR code, você paga no app do banco e ela destrava sozinha quando o Pix cai. No cartão, ela abre a página de pagamento da Efí no navegador (o número do cartão fica só lá) e destrava sozinha quando o cartão é aprovado. Faltando poucos dias pra vencer, ela avisa pra renovar. A licença também pode ser ativada colando uma chave.
 

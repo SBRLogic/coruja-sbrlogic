@@ -2,6 +2,7 @@
 // (E-mails, Agenda, Histórico da bateria e ajustes "Vim do Windows").
 
 import AppKit
+import CoreLocation
 import CryptoKit
 import SwiftUI
 
@@ -27,6 +28,7 @@ final class Janela: NSObject, NSWindowDelegate {
         }
         Coruja.shared.lerAjustesWindows()
         Coruja.shared.historico = Historico.ler(dias: 7)
+        Mural.shared.atualizar()
         NSApp.setActivationPolicy(.regular) // com a janela aberta, a coruja aparece no Dock e no ⌘Tab
         NSApp.activate(ignoringOtherApps: true)
         janela?.makeKeyAndOrderFront(nil)
@@ -52,22 +54,29 @@ struct TelaCheia: View {
                     .frame(width: 360)
                     .background(RoundedRectangle(cornerRadius: 12).fill(Color.primary.opacity(0.03)))
                 VStack(spacing: 16) {
-                    Cartao(c: c, titulo: "E-mails principais", icone: "envelope.fill") {
+                    Cartao(c: c, id: "tempo", titulo: "Tempo", icone: "cloud.sun.fill", cresce: false) { CartaoTempo(m: Mural.shared) }
+                    Cartao(c: c, id: "noticias", titulo: "Notícias", icone: "newspaper.fill") { CartaoNoticias(m: Mural.shared) }
+                    Cartao(c: c, id: "emails", titulo: "E-mails principais", icone: "envelope.fill") {
                         EmBreve(texto: "Conecte o seu Outlook e veja aqui só os e-mails não lidos que importam, com atalho pra abrir.")
                     }
-                    Cartao(c: c, titulo: "Agenda do dia", icone: "calendar") {
+                    Cartao(c: c, id: "agenda", titulo: "Agenda do dia", icone: "calendar") {
                         EmBreve(texto: "Seus compromissos de hoje e o próximo, puxados do Outlook.")
                     }
                 }
+                .frame(maxHeight: .infinity, alignment: .top)
                 VStack(spacing: 16) {
-                    Cartao(c: c, titulo: "Histórico da bateria", icone: "chart.line.uptrend.xyaxis") { GraficoBateria(pontos: c.historico) }
-                    Cartao(c: c, titulo: "Vim do Windows", icone: "laptopcomputer") { AjustesWindows(c: c) }
+                    Cartao(c: c, id: "historico", titulo: "Histórico da bateria", icone: "chart.line.uptrend.xyaxis") {
+                        GraficoBateria(pontos: c.historico)
+                    }
+                    Cartao(c: c, id: "windows", titulo: "Vim do Windows", icone: "laptopcomputer") { AjustesWindows(c: c) }
                 }
+                .frame(maxHeight: .infinity, alignment: .top)
             }
             .padding(16)
         }
         .frame(minWidth: 1060, minHeight: 740)
         .sheet(isPresented: $c.planosAbertos) { Planos(c: c) }
+        .onChange(of: c.pro) { if $0 { Mural.shared.atualizar() } } // acabou de virar Pro: já busca notícias e tempo
     }
 
     private var topo: some View {
@@ -96,11 +105,17 @@ struct TelaCheia: View {
 }
 
 /// Cartão de um recurso do Pro. Sem Pro, o conteúdo fica embaçado com um cadeado por cima.
+/// Um clique no título minimiza: sobra só a faixa do título e os outros cartões da coluna ganham o espaço.
 struct Cartao<Conteudo: View>: View {
     @ObservedObject var c: Coruja
+    @ObservedObject var m = Mural.shared
+    let id: String
     let titulo: String
     let icone: String
+    var cresce = true // false: fica do tamanho do conteúdo (o do tempo) e deixa o espaço pros outros
     @ViewBuilder let conteudo: () -> Conteudo
+
+    private var aberto: Bool { !m.minimizados.contains(id) }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -111,27 +126,35 @@ struct Cartao<Conteudo: View>: View {
                 Text("PRO").font(.system(size: 9.5, weight: .heavy)).tracking(0.6)
                     .padding(.horizontal, 6).padding(.vertical, 2)
                     .background(Capsule().fill(Color.accentColor.opacity(0.18)))
+                Image(systemName: aberto ? "minus.circle" : "plus.circle").font(.system(size: 14)).foregroundStyle(.secondary)
             }
-            ZStack {
-                conteudo()
-                    .disabled(!c.pro)
-                    .blur(radius: c.pro ? 0 : 7)
-                    .opacity(c.pro ? 1 : 0.35)
-                if !c.pro {
-                    VStack(spacing: 8) {
-                        Image(systemName: "lock.fill").font(.system(size: 20)).foregroundStyle(.secondary)
-                        Text("Faz parte do Pro").font(.system(size: 12, weight: .semibold))
-                        Button("Conhecer o Pro") { c.planosAbertos = true }.controlSize(.small)
-                    }
-                    .padding(14)
-                    .background(RoundedRectangle(cornerRadius: 10).fill(Color(nsColor: .windowBackgroundColor).opacity(0.9)))
-                }
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .contentShape(Rectangle())
+            .onTapGesture { m.alternar(id) }
+            .help(aberto ? "Minimizar" : "Abrir")
+            if aberto { corpo }
         }
         .padding(14)
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .frame(maxWidth: .infinity, maxHeight: aberto && cresce ? .infinity : nil, alignment: .topLeading)
         .background(RoundedRectangle(cornerRadius: 12).fill(Color.primary.opacity(0.04)))
+    }
+
+    private var corpo: some View {
+        ZStack {
+            conteudo()
+                .disabled(!c.pro)
+                .blur(radius: c.pro ? 0 : 7)
+                .opacity(c.pro ? 1 : 0.35)
+            if !c.pro {
+                VStack(spacing: 8) {
+                    Image(systemName: "lock.fill").font(.system(size: 20)).foregroundStyle(.secondary)
+                    Text("Faz parte do Pro").font(.system(size: 12, weight: .semibold))
+                    Button("Conhecer o Pro") { c.planosAbertos = true }.controlSize(.small)
+                }
+                .padding(14)
+                .background(RoundedRectangle(cornerRadius: 10).fill(Color(nsColor: .windowBackgroundColor).opacity(0.9)))
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: cresce ? .infinity : nil)
     }
 }
 
@@ -362,6 +385,459 @@ struct AjustesWindows: View {
             Spacer(minLength: 0)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+    }
+}
+
+// MARK: - Mural: cartões que minimizam, notícias e tempo
+
+/// Estado dos cartões da janela grande. As escolhas (minimizados, tema, lugar e cidade) ficam guardadas.
+@MainActor
+final class Mural: ObservableObject {
+    static let shared = Mural()
+    private let ud = UserDefaults.standard
+    private let geocoder = CLGeocoder()
+    private var noticiasEm = Date.distantPast
+    private var tempoEm = Date.distantPast
+
+    @Published private(set) var minimizados: Set<String>
+    @Published var tema: String { didSet { ud.set(tema, forKey: "noticiasTema"); buscarNoticias() } }
+    @Published var lugar: String
+    @Published private(set) var noticias: [Noticia] = []
+    @Published private(set) var avisoNoticias: String?
+    @Published private(set) var tempo: Previsao.Agora?
+    @Published private(set) var avisoTempo: String?
+    @Published var cidadeDigitada = ""
+    @Published var trocandoCidade = false
+    var temCidade: Bool { ud.string(forKey: "tempoCidade") != nil }
+
+    private init() {
+        minimizados = Set(ud.stringArray(forKey: "minimizados") ?? ["emails", "agenda"]) // os que ainda não chegaram
+        tema = ud.string(forKey: "noticiasTema") ?? Noticias.temas[0].nome
+        lugar = ud.string(forKey: "noticiasLugar") ?? ""
+    }
+
+    func alternar(_ id: String) {
+        withAnimation(.easeInOut(duration: 0.2)) {
+            if minimizados.remove(id) == nil { minimizados.insert(id) }
+        }
+        ud.set(minimizados.sorted(), forKey: "minimizados")
+    }
+
+    /// Ao abrir a janela: busca de novo o que tiver mais de 30 minutos. Sem Pro não busca (o cartão fica trancado).
+    func atualizar() {
+        guard Coruja.shared.pro else { return }
+        if Date().timeIntervalSince(noticiasEm) > 1800 { buscarNoticias() }
+        if Date().timeIntervalSince(tempoEm) > 1800 { buscarTempo() }
+    }
+
+    func mudouLugar() {
+        lugar = lugar.trimmingCharacters(in: .whitespaces)
+        ud.set(lugar, forKey: "noticiasLugar")
+        buscarNoticias()
+    }
+
+    func buscarNoticias() {
+        guard let url = Noticias.url(tema: tema, lugar: lugar) else { return }
+        noticiasEm = Date()
+        if noticias.isEmpty { avisoNoticias = "Carregando as manchetes…" }
+        URLSession.shared.dataTask(with: url) { dados, resposta, _ in
+            let ok = (resposta as? HTTPURLResponse)?.statusCode == 200
+            let itens = ok ? Noticias.ler(dados ?? Data()) : []
+            DispatchQueue.main.async {
+                principal {
+                    let m = Mural.shared
+                    guard url == Noticias.url(tema: m.tema, lugar: m.lugar) else { return } // trocou o tema no meio: vale a busca nova
+                    guard ok else {
+                        m.avisoNoticias = "Sem conexão agora. Tento de novo quando você abrir a janela."
+                        m.noticiasEm = .distantPast
+                        return
+                    }
+                    m.noticias = itens
+                    m.avisoNoticias = itens.isEmpty ? "Nenhuma notícia encontrada pra essa busca." : nil
+                }
+            }
+        }.resume()
+    }
+
+    func escolherCidade() {
+        let texto = cidadeDigitada.trimmingCharacters(in: .whitespaces)
+        guard !texto.isEmpty else { return }
+        avisoTempo = "Procurando \(texto)…"
+        geocoder.geocodeAddressString(texto) { lugares, _ in // a busca de endereço do próprio macOS, sem chave
+            DispatchQueue.main.async { principal { Mural.shared.achou(lugares?.first, digitado: texto) } }
+        }
+    }
+
+    private func achou(_ p: CLPlacemark?, digitado: String) {
+        guard let p, let pos = p.location?.coordinate else {
+            avisoTempo = "Não achei essa cidade. Tente com o estado, ex.: Campinas, SP."
+            return
+        }
+        ud.set([p.locality ?? p.name ?? digitado, p.administrativeArea].compactMap { $0 }.joined(separator: ", "), forKey: "tempoCidade")
+        ud.set(pos.latitude, forKey: "tempoLat")
+        ud.set(pos.longitude, forKey: "tempoLon")
+        trocandoCidade = false
+        avisoTempo = nil
+        tempo = nil
+        buscarTempo()
+    }
+
+    func buscarTempo() {
+        guard let cidade = ud.string(forKey: "tempoCidade") else { return }
+        tempoEm = Date()
+        Previsao.buscar(lat: ud.double(forKey: "tempoLat"), lon: ud.double(forKey: "tempoLon"), cidade: cidade) { agora in
+            DispatchQueue.main.async {
+                principal {
+                    let m = Mural.shared
+                    if let agora {
+                        m.tempo = agora
+                        m.avisoTempo = nil
+                    } else {
+                        m.avisoTempo = "Não consegui ver a previsão agora. Tento de novo quando você abrir a janela."
+                        m.tempoEm = .distantPast
+                    }
+                }
+            }
+        }
+    }
+}
+
+struct Noticia: Identifiable {
+    let titulo: String
+    let fonte: String
+    let link: URL
+    let data: Date?
+    var id: String { link.absoluteString }
+}
+
+/// Manchetes do Google Notícias (RSS público, sem chave). Com cidade, vira busca pela cidade (e pelo tema) dos últimos 7 dias.
+enum Noticias {
+    struct Tema {
+        let nome: String
+        let codigo: String? // tema do Google Notícias
+        let palavra: String? // entra na busca quando tem cidade
+    }
+
+    static let temas = [
+        Tema(nome: "Principais", codigo: nil, palavra: nil),
+        Tema(nome: "Brasil", codigo: "NATION", palavra: nil),
+        Tema(nome: "Mundo", codigo: "WORLD", palavra: nil),
+        Tema(nome: "Economia", codigo: "BUSINESS", palavra: "economia"),
+        Tema(nome: "Tecnologia", codigo: "TECHNOLOGY", palavra: "tecnologia"),
+        Tema(nome: "Esportes", codigo: "SPORTS", palavra: "esporte"),
+        Tema(nome: "Entretenimento", codigo: "ENTERTAINMENT", palavra: "cultura"),
+        Tema(nome: "Ciência", codigo: "SCIENCE", palavra: "ciência"),
+        Tema(nome: "Saúde", codigo: "HEALTH", palavra: "saúde"),
+    ]
+
+    static func url(tema: String, lugar: String) -> URL? {
+        let t = temas.first { $0.nome == tema } ?? temas[0]
+        var c = URLComponents(string: "https://news.google.com/rss")
+        var busca: [URLQueryItem] = []
+        if !lugar.isEmpty {
+            c?.path = "/rss/search"
+            busca = [URLQueryItem(name: "q", value: ["\"\(lugar)\"", t.palavra, "when:7d"].compactMap { $0 }.joined(separator: " "))]
+        } else if let codigo = t.codigo {
+            c?.path = "/rss/headlines/section/topic/\(codigo)"
+        }
+        c?.queryItems = busca + [URLQueryItem(name: "hl", value: "pt-BR"), URLQueryItem(name: "gl", value: "BR"),
+                                 URLQueryItem(name: "ceid", value: "BR:pt-419")]
+        return c?.url
+    }
+
+    static func ler(_ dados: Data) -> [Noticia] { LeitorRSS.ler(dados) }
+
+    static func haQuanto(_ d: Date?) -> String? {
+        guard let d else { return nil }
+        let f = RelativeDateTimeFormatter()
+        f.locale = Locale(identifier: "pt_BR")
+        f.unitsStyle = .short
+        return f.localizedString(for: min(d, Date()), relativeTo: Date())
+    }
+}
+
+/// Lê o RSS: título, link, data e veículo de cada manchete, das mais novas pras mais velhas.
+private final class LeitorRSS: NSObject, XMLParserDelegate {
+    private var itens: [Noticia] = []
+    private var item: [String: String]?
+    private var campo = ""
+
+    private static let datas: DateFormatter = {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.dateFormat = "EEE, dd MMM yyyy HH:mm:ss zzz"
+        return f
+    }()
+
+    static func ler(_ dados: Data) -> [Noticia] {
+        let leitor = LeitorRSS()
+        let parser = XMLParser(data: dados)
+        parser.delegate = leitor
+        parser.parse()
+        var vistas = Set<String>() // a mesma manchete às vezes vem de dois veículos
+        let unicas = leitor.itens.filter { vistas.insert($0.titulo).inserted }
+        return Array(unicas.sorted { ($0.data ?? .distantPast) > ($1.data ?? .distantPast) }.prefix(20))
+    }
+
+    func parser(_ parser: XMLParser, didStartElement nome: String, namespaceURI: String?, qualifiedName: String?,
+                attributes: [String: String]) {
+        if nome == "item" { item = [:] }
+        campo = nome
+    }
+
+    func parser(_ parser: XMLParser, foundCharacters texto: String) {
+        guard item != nil, ["title", "link", "pubDate", "source"].contains(campo) else { return }
+        item?[campo, default: ""] += texto
+    }
+
+    func parser(_ parser: XMLParser, didEndElement nome: String, namespaceURI: String?, qualifiedName: String?) {
+        campo = ""
+        guard nome == "item", let i = item else { return }
+        item = nil
+        let limpo = { (chave: String) in (i[chave] ?? "").trimmingCharacters(in: .whitespacesAndNewlines) }
+        let fonte = limpo("source")
+        var titulo = limpo("title")
+        if !fonte.isEmpty, titulo.hasSuffix(" - \(fonte)") { titulo = String(titulo.dropLast(fonte.count + 3)) }
+        guard !titulo.isEmpty, let link = URL(string: limpo("link")) else { return }
+        itens.append(Noticia(titulo: titulo, fonte: fonte, link: link, data: Self.datas.date(from: limpo("pubDate"))))
+    }
+}
+
+/// Previsão do MET Norway (instituto de meteorologia da Noruega): grátis, sem chave e liberada até pra uso comercial,
+/// pedindo só o crédito e um User-Agent que diga quem é o app.
+enum Previsao {
+    struct Dia: Identifiable {
+        let id: Date
+        let min: Double
+        let max: Double
+        let simbolo: String
+    }
+
+    struct Agora {
+        let cidade: String
+        let temp: Double
+        let simbolo: String
+        let umidade: Double?
+        let ventoKmh: Double?
+        let chuvaMm: Double? // na próxima hora
+        let min24: Double
+        let max24: Double
+        let dias: [Dia]
+    }
+
+    private struct Resposta: Decodable {
+        struct Props: Decodable { let timeseries: [Ponto] }
+        struct Ponto: Decodable { let time: Date; let data: Dados }
+        struct Dados: Decodable { let instant: Instante; let next_1_hours: Bloco?; let next_6_hours: Bloco? }
+        struct Instante: Decodable { let details: Medidas }
+        struct Medidas: Decodable { let air_temperature: Double?; let relative_humidity: Double?; let wind_speed: Double? }
+        struct Bloco: Decodable { let summary: Resumo; let details: Chuva? }
+        struct Resumo: Decodable { let symbol_code: String }
+        struct Chuva: Decodable { let precipitation_amount: Double? }
+        let properties: Props
+    }
+
+    static func buscar(lat: Double, lon: Double, cidade: String, pronto: @escaping (Agora?) -> Void) {
+        var c = URLComponents(string: "https://api.met.no/weatherapi/locationforecast/2.0/compact")
+        c?.queryItems = [URLQueryItem(name: "lat", value: String(format: "%.4f", lat)), // o MET pede no máximo 4 casas
+                         URLQueryItem(name: "lon", value: String(format: "%.4f", lon))]
+        guard let url = c?.url else { return pronto(nil) }
+        var pedido = URLRequest(url: url)
+        let versao = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "1"
+        pedido.setValue("Coruja-SBRLogic/\(versao) github.com/SBRLogic/coruja-sbrlogic", forHTTPHeaderField: "User-Agent")
+        URLSession.shared.dataTask(with: pedido) { dados, resposta, _ in
+            guard let dados, (resposta as? HTTPURLResponse)?.statusCode == 200 else { return pronto(nil) }
+            pronto(ler(dados, cidade: cidade))
+        }.resume()
+    }
+
+    static func ler(_ dados: Data, cidade: String, agora: Date = Date()) -> Agora? {
+        let leitor = JSONDecoder()
+        leitor.dateDecodingStrategy = .iso8601
+        guard let pontos = try? leitor.decode(Resposta.self, from: dados).properties.timeseries,
+              let atual = pontos.last(where: { $0.time <= agora }) ?? pontos.first,
+              let temp = atual.data.instant.details.air_temperature else { return nil }
+        let proximas = pontos.filter { $0.time >= atual.time && $0.time < agora.addingTimeInterval(86_400) }
+            .compactMap(\.data.instant.details.air_temperature)
+        let cal = Calendar.current
+        let hoje = cal.startOfDay(for: agora)
+        let dias = Dictionary(grouping: pontos) { cal.startOfDay(for: $0.time) }
+            .filter { $0.key > hoje }
+            .sorted { $0.key < $1.key }
+            .prefix(4)
+            .compactMap { dia, ps -> Dia? in
+                let temps = ps.compactMap(\.data.instant.details.air_temperature)
+                guard let menor = temps.min(), let maior = temps.max() else { return nil }
+                // o resumo das 6 horas que começam mais perto do meio-dia diz como vai ser o dia
+                let meioDia = ps.min { abs(cal.component(.hour, from: $0.time) - 12) < abs(cal.component(.hour, from: $1.time) - 12) }
+                let simbolo = meioDia?.data.next_6_hours?.summary.symbol_code ?? meioDia?.data.next_1_hours?.summary.symbol_code
+                return Dia(id: dia, min: menor, max: maior, simbolo: simbolo ?? "cloudy")
+            }
+        let d = atual.data
+        return Agora(cidade: cidade, temp: temp,
+                     simbolo: d.next_1_hours?.summary.symbol_code ?? d.next_6_hours?.summary.symbol_code ?? "cloudy",
+                     umidade: d.instant.details.relative_humidity,
+                     ventoKmh: d.instant.details.wind_speed.map { $0 * 3.6 },
+                     chuvaMm: d.next_1_hours?.details?.precipitation_amount,
+                     min24: proximas.min() ?? temp, max24: proximas.max() ?? temp, dias: dias)
+    }
+
+    /// Código do MET (ex.: "partlycloudy_day", "lightrainshowers_night") vira ícone do sistema e nome em português.
+    static func icone(_ codigo: String, deDia: Bool = false) -> (simbolo: String, nome: String) {
+        let noite = !deDia && codigo.hasSuffix("_night")
+        let base = codigo.components(separatedBy: "_").first ?? codigo
+        if base.contains("thunder") { return ("cloud.bolt.rain.fill", "Trovoadas") }
+        if base.contains("sleet") { return ("cloud.sleet.fill", "Chuva com neve") }
+        if base.contains("snow") { return ("cloud.snow.fill", "Neve") }
+        if base.hasPrefix("heavyrain") { return ("cloud.heavyrain.fill", "Chuva forte") }
+        if base.hasPrefix("lightrain") { return ("cloud.drizzle.fill", "Chuva fraca") }
+        if base.hasPrefix("rain") { return ("cloud.rain.fill", "Chuva") }
+        switch base {
+        case "fog": return ("cloud.fog.fill", "Neblina")
+        case "partlycloudy": return (noite ? "cloud.moon.fill" : "cloud.sun.fill", "Parcialmente nublado")
+        case "fair": return (noite ? "moon.fill" : "sun.max.fill", "Poucas nuvens")
+        case "clearsky": return (noite ? "moon.stars.fill" : "sun.max.fill", "Céu limpo")
+        default: return ("cloud.fill", "Nublado")
+        }
+    }
+
+    static func graus(_ t: Double) -> String { "\(Int(t.rounded()))°" }
+
+    static func diaDaSemana(_ d: Date) -> String {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "pt_BR")
+        f.dateFormat = "EEE"
+        return f.string(from: d).replacingOccurrences(of: ".", with: "").capitalized
+    }
+}
+
+struct CartaoNoticias: View {
+    @ObservedObject var m: Mural
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 9) {
+            HStack(spacing: 6) {
+                Picker("", selection: $m.tema) {
+                    ForEach(Noticias.temas, id: \.nome) { Text($0.nome).tag($0.nome) }
+                }
+                .labelsHidden()
+                .frame(width: 128)
+                TextField("Cidade (opcional)", text: $m.lugar)
+                    .textFieldStyle(.roundedBorder)
+                    .onSubmit { m.mudouLugar() }
+                    .help("Digite a cidade e aperte Enter. Em branco, notícias do Brasil todo.")
+                Button { m.buscarNoticias() } label: { Image(systemName: "arrow.clockwise") }
+                    .buttonStyle(.borderless)
+                    .help("Atualizar")
+            }
+            .controlSize(.small)
+            if let aviso = m.avisoNoticias {
+                Text(aviso).font(.system(size: 11)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            }
+            ScrollView {
+                VStack(alignment: .leading, spacing: 10) {
+                    ForEach(m.noticias) { n in
+                        Button { NSWorkspace.shared.open(n.link) } label: {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(n.titulo).font(.system(size: 12, weight: .medium)).lineLimit(2).multilineTextAlignment(.leading)
+                                Text([n.fonte, Noticias.haQuanto(n.data)].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · "))
+                                    .font(.system(size: 10.5)).foregroundStyle(.secondary)
+                            }
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .help("Abrir no navegador")
+                    }
+                }
+            }
+            Text("Manchetes do Google Notícias. Clique pra abrir.").font(.system(size: 9.5)).foregroundStyle(.tertiary)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+    }
+}
+
+struct CartaoTempo: View {
+    @ObservedObject var m: Mural
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            if let t = m.tempo, !m.trocandoCidade {
+                let agora = Previsao.icone(t.simbolo)
+                HStack(spacing: 12) {
+                    Image(systemName: agora.simbolo).symbolRenderingMode(.multicolor).font(.system(size: 30))
+                        .shadow(color: .black.opacity(0.18), radius: 1, y: 0.5) // nuvem branca no fundo claro
+                    VStack(alignment: .leading, spacing: 0) {
+                        Text(Previsao.graus(t.temp)).font(.system(size: 28, weight: .semibold))
+                        Text(agora.nome).font(.system(size: 12))
+                    }
+                    Spacer()
+                    VStack(alignment: .trailing, spacing: 3) {
+                        Text(t.cidade).font(.system(size: 12, weight: .semibold)).foregroundStyle(.primary)
+                        Text("Mín \(Previsao.graus(t.min24)) · máx \(Previsao.graus(t.max24))")
+                        if let u = t.umidade { Text("Umidade \(Int(u.rounded()))%") }
+                        if let v = t.ventoKmh { Text("Vento \(Int(v.rounded())) km/h") }
+                    }
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                }
+                if let mm = t.chuvaMm, mm > 0 {
+                    Label("Chuva na próxima hora: \(String(format: "%.1f", mm).replacingOccurrences(of: ".", with: ",")) mm",
+                          systemImage: "drop.fill")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.blue)
+                }
+                HStack(spacing: 0) {
+                    ForEach(t.dias) { d in
+                        VStack(spacing: 3) {
+                            Text(Previsao.diaDaSemana(d.id)).font(.system(size: 10.5, weight: .medium)).foregroundStyle(.secondary)
+                            Image(systemName: Previsao.icone(d.simbolo, deDia: true).simbolo)
+                                .symbolRenderingMode(.multicolor).font(.system(size: 15)).frame(height: 18)
+                                .shadow(color: .black.opacity(0.18), radius: 1, y: 0.5)
+                            HStack(spacing: 3) {
+                                Text(Previsao.graus(d.max)).fontWeight(.semibold)
+                                Text(Previsao.graus(d.min)).foregroundStyle(.secondary)
+                            }
+                            .font(.system(size: 10.5))
+                        }
+                        .frame(maxWidth: .infinity)
+                    }
+                }
+                .padding(.vertical, 6)
+                .background(RoundedRectangle(cornerRadius: 8).fill(Color.primary.opacity(0.04)))
+                HStack {
+                    Text("Previsão: MET Norway").font(.system(size: 9.5)).foregroundStyle(.tertiary)
+                    Spacer()
+                    trocar
+                }
+            } else if m.temCidade, !m.trocandoCidade {
+                Text(m.avisoTempo ?? "Carregando a previsão…").font(.system(size: 11.5)).foregroundStyle(.secondary)
+                trocar
+            } else {
+                Text("De qual cidade você quer ver o tempo?").font(.system(size: 12))
+                HStack(spacing: 6) {
+                    TextField("Ex.: Campinas, SP", text: $m.cidadeDigitada)
+                        .textFieldStyle(.roundedBorder)
+                        .onSubmit { m.escolherCidade() }
+                    Button("OK") { m.escolherCidade() }
+                    if m.temCidade { Button("Cancelar") { m.trocandoCidade = false } }
+                }
+                .controlSize(.small)
+                if let aviso = m.avisoTempo {
+                    Text(aviso).font(.system(size: 11)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .topLeading)
+    }
+
+    private var trocar: some View {
+        Button("Trocar cidade") {
+            m.cidadeDigitada = ""
+            m.trocandoCidade = true
+        }
+        .buttonStyle(.borderless)
+        .font(.system(size: 11))
     }
 }
 
