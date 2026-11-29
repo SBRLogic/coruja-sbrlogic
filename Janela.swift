@@ -1033,7 +1033,7 @@ struct Planos: View {
                     "Saúde da bateria e Modo Pouca Energia", "Mini Monitor de Atividade",
                 ])
                 plano("Pro", "R$ \(Servidor.preco) por mês, no Pix ou no cartão", destaque: true, itens: [
-                    "Tudo do Grátis", "Histórico da bateria", "Ajustes \"Vim do Windows\"",
+                    "Tudo do Grátis", "Histórico da bateria", "Ajustes \"Vim do Windows\"", "Tempo e Notícias",
                     "E-mails principais do Outlook (em breve)", "Agenda do dia (em breve)",
                 ])
             }
