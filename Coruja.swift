@@ -172,10 +172,13 @@ final class Coruja: ObservableObject {
     @Published var guardaCalor = true { didSet { ud.set(guardaCalor, forKey: "calor"); tick() } }
     @Published var bateriaMin = 15 { didSet { ud.set(bateriaMin, forKey: "bateriaMin"); tick() } }
     @Published var cafezinho = false { didSet { ud.set(cafezinho, forKey: "cafe"); cafe() } }
+    @Published var avisosBateria = true { didSet { ud.set(avisosBateria, forKey: "avisosBateria") } }
+    @Published private(set) var cuidados: [Cuidado] = []
 
     // Estado só da tela. Fica aqui porque no SDK novo @State virou macro, e a macro só vem com o Xcode.
     @Published var processos: [Proc] = []
     @Published var escolhendo = false
+    @Published var ajustesAbertos = false
 
     private let ud = UserDefaults.standard
     private var relogio: Timer?
@@ -184,10 +187,12 @@ final class Coruja: ObservableObject {
     private var segurarAte: Date?
     private var sessao: Sessao?
     private var cafeID: IOPMAssertionID = 0
+    private var cheiaDesde: Date? // desde quando está em 100% na tomada
+    private var avisadoEm: [String: Date] = [:]
     private var atividade: NSObjectProtocol?
 
     init() {
-        ud.register(defaults: ["travar": true, "piar": true, "calor": true, "bateriaMin": 15])
+        ud.register(defaults: ["travar": true, "piar": true, "calor": true, "bateriaMin": 15, "avisosBateria": true])
         leitura = Sensor.ler()
         ultimaTampa = leitura.tampaFechada
         autorizado = Permissao.instalada
@@ -202,6 +207,7 @@ final class Coruja: ObservableObject {
         guardaCalor = ud.bool(forKey: "calor")
         bateriaMin = ud.integer(forKey: "bateriaMin")
         cafezinho = ud.bool(forKey: "cafe") // o didSet já liga o cafezinho se estava ligado
+        avisosBateria = ud.bool(forKey: "avisosBateria")
         if let dados = ud.data(forKey: "diario"), let d = try? JSONDecoder().decode([Sessao].self, from: dados) {
             diario = d
         }
@@ -382,6 +388,7 @@ final class Coruja: ObservableObject {
         leitura = Sensor.ler()
         uso = Monitor.ler()
         autorizado = Permissao.instalada // percebe se alguém criou ou apagou o arquivo por fora
+        cuidarDaBateria()
         if leitura.tampaFechada != ultimaTampa { tampaMudou(fechada: leitura.tampaFechada) }
         if let s = segurarAte, s > Date() { return } // acabou de mandar dormir: não atrapalha
 
@@ -426,6 +433,46 @@ final class Coruja: ObservableObject {
             return (false, "O Mac esquentou demais: deixei dormir pra esfriar.")
         }
         return (true, nil)
+    }
+
+    // MARK: Cuidados com a bateria
+
+    private func cuidarDaBateria() {
+        let agora = Date()
+        if leitura.naTomada, (leitura.bateria ?? 0) >= 99 { cheiaDesde = cheiaDesde ?? agora } else { cheiaDesde = nil }
+        let novos = Self.cuidados(nivel: leitura.bateria, naTomada: leitura.naTomada, carregando: uso.carregando,
+                                  temp: uso.tempBateria, capacidade: uso.capacidadeBateria, ciclos: uso.ciclos,
+                                  ciclosProjeto: uso.ciclosProjeto, cheiaHa: cheiaDesde.map { agora.timeIntervalSince($0) } ?? 0)
+        if avisosBateria { // notificação no máximo a cada 6 h por tipo, pra não virar chatice
+            for c in novos where c.avisar && agora.timeIntervalSince(avisadoEm[c.id] ?? .distantPast) > 6 * 3600 {
+                avisadoEm[c.id] = agora
+                Aviso.mandar("Cuidado com a bateria", c.texto)
+            }
+        }
+        if novos != cuidados { cuidados = novos }
+    }
+
+    /// O que vicia bateria de lítio: calor, ficar sempre em 100% e chegar perto de zero. Função pura, testada no --teste.
+    nonisolated static func cuidados(nivel: Int?, naTomada: Bool, carregando: Bool, temp: Double?, capacidade: Double?,
+                                     ciclos: Int?, ciclosProjeto: Int, cheiaHa: TimeInterval) -> [Cuidado] {
+        var c: [Cuidado] = []
+        if let t = temp, carregando, t >= 38 {
+            c.append(Cuidado(id: "quente-carregando", texto: "Bateria a \(Int(t.rounded())) °C carregando. Calor é o que mais vicia bateria: deixe o Mac num lugar ventilado, longe de cama, colo ou sol.", avisar: true))
+        } else if let t = temp, t >= 42 {
+            c.append(Cuidado(id: "quente", texto: "Bateria a \(Int(t.rounded())) °C. Ela sofre com calor: evite sol, carro fechado e cobertor.", avisar: true))
+        }
+        if naTomada, cheiaHa >= 6 * 3600 {
+            c.append(Cuidado(id: "cheia", texto: "Faz \(Int(cheiaHa / 3600)) h que a bateria está em 100% na tomada. Ficar sempre cheia cansa a bateria: deixe o Carregamento Otimizado ligado (Ajustes do Sistema > Bateria) ou tire da tomada de vez em quando.", avisar: true))
+        }
+        if !naTomada, let n = nivel, n <= 10 {
+            c.append(Cuidado(id: "quase-zero", texto: "Bateria em \(n)%. Chegar perto de zero com frequência vicia a bateria: tente carregar antes dos 20%.", avisar: true))
+        }
+        if let cap = capacidade, cap < 80 {
+            c.append(Cuidado(id: "gasta", texto: "A bateria guarda \(Int(cap.rounded(.up)))% do que guardava nova. Abaixo de 80% a Apple recomenda trocar.", avisar: false))
+        } else if let ci = ciclos, ci >= ciclosProjeto * 9 / 10 {
+            c.append(Cuidado(id: "ciclos", texto: "\(ci) ciclos de carga, perto dos \(ciclosProjeto) pra que ela foi feita. É normal ela ir segurando menos.", avisar: false))
+        }
+        return c
     }
 
     // MARK: Tampa e sono
@@ -607,6 +654,19 @@ struct Uso {
     var redeDesce = 0.0
     var redeSobe = 0.0
     var temperatura: Double? // °C, quando o Mac deixa ler
+    // saúde da bateria
+    var capacidadeBateria: Double? // % do que ela guardava nova (a "Capacidade Máxima" dos Ajustes)
+    var ciclos: Int?
+    var ciclosProjeto = 1000
+    var tempBateria: Double? // °C
+    var carregando = false
+}
+
+/// Um cuidado com a bateria que vale mostrar agora. `avisar` = vira notificação, não só aparece no painel.
+struct Cuidado: Identifiable, Equatable {
+    let id: String
+    let texto: String
+    let avisar: Bool
 }
 
 @MainActor
@@ -634,7 +694,26 @@ enum Monitor {
         }
         antes = (disco, rede, agora)
         u.temperatura = temperatura()
+        bateria(&u)
         return u
+    }
+
+    /// Capacidade de hoje sobre a de fábrica (é a conta dos Ajustes do Sistema), ciclos e temperatura.
+    /// Os nomes mudam entre versões do macOS e entre Intel e Apple Silicon: procura em BatteryData e no topo.
+    private static func bateria(_ u: inout Uso) {
+        let s = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("AppleSmartBattery"))
+        guard s != 0 else { return } // Mac de mesa
+        defer { IOObjectRelease(s) }
+        func prop(_ k: String) -> Any? { IORegistryEntryCreateCFProperty(s, k as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue() }
+        let dados = prop("BatteryData") as? [String: Any] ?? [:]
+        func num(_ k: String) -> Double? { ((dados[k] ?? prop(k)) as? NSNumber)?.doubleValue }
+        if let fabrica = num("DesignCapacity"), fabrica > 0, let hoje = num("NominalChargeCapacity") ?? num("AppleRawMaxCapacity") {
+            u.capacidadeBateria = min(100, hoje / fabrica * 100)
+        }
+        u.ciclos = (prop("CycleCount") as? NSNumber)?.intValue
+        u.ciclosProjeto = (prop("DesignCycleCount9C") as? NSNumber)?.intValue ?? 1000
+        u.carregando = prop("IsCharging") as? Bool ?? false
+        u.tempBateria = termometros?.bateria.flatMap(graus) ?? num("Temperature").map { $0 / 100 }
     }
 
     /// Fração do tempo de CPU ocupado desde a última leitura, todos os núcleos juntos.
@@ -711,7 +790,7 @@ enum Monitor {
     private typealias Evento = @convention(c) (AnyObject, Int64, Int32, Int64) -> Unmanaged<AnyObject>?
     private typealias Valor = @convention(c) (AnyObject, Int32) -> Double
 
-    private static let termometros: (cliente: AnyObject, sensores: [AnyObject], evento: Evento, valor: Valor)? = {
+    private static let termometros: (cliente: AnyObject, nucleos: [AnyObject], bateria: AnyObject?, evento: Evento, valor: Valor)? = {
         guard let h = dlopen(nil, RTLD_NOW),
               let criar = dlsym(h, "IOHIDEventSystemClientCreate"), let filtrar = dlsym(h, "IOHIDEventSystemClientSetMatching"),
               let servicos = dlsym(h, "IOHIDEventSystemClientCopyServices"),
@@ -723,21 +802,24 @@ enum Monitor {
         guard let todos = unsafeBitCast(servicos, to: Servicos.self)(cliente)?.takeRetainedValue() as? [AnyObject]
         else { return nil }
         let nome = unsafeBitCast(propriedade, to: Propriedade.self)
-        // os sensores "tdie" ficam nos núcleos do processador; sem eles, usa todos
-        let nucleos = todos.filter { (nome($0, "Product" as CFString)?.takeRetainedValue() as? String)?.contains("tdie") == true }
-        let sensores = nucleos.isEmpty ? todos : nucleos
-        guard !sensores.isEmpty else { return nil }
-        return (cliente, sensores, unsafeBitCast(evento, to: Evento.self), unsafeBitCast(valor, to: Valor.self))
+        let produto = { (s: AnyObject) in (nome(s, "Product" as CFString)?.takeRetainedValue() as? String) ?? "" }
+        // "tdie" são os núcleos do processador (sem eles, usa todos); "gas gauge battery" é a bateria
+        let nucleos = todos.filter { produto($0).contains("tdie") }
+        let bateria = todos.first { produto($0).localizedCaseInsensitiveContains("battery") }
+        guard !todos.isEmpty else { return nil }
+        return (cliente, nucleos.isEmpty ? todos : nucleos, bateria,
+                unsafeBitCast(evento, to: Evento.self), unsafeBitCast(valor, to: Valor.self))
     }()
 
+    private static func graus(_ sensor: AnyObject) -> Double? {
+        guard let t = termometros, let e = t.evento(sensor, 15, 0, 0)?.takeRetainedValue() else { return nil } // 15 = temperatura
+        let v = t.valor(e, 15 << 16)
+        return (1.0...130.0).contains(v) ? v : nil
+    }
+
     private static func temperatura() -> Double? {
-        guard let t = termometros else { return nil }
-        let graus = t.sensores.compactMap { s -> Double? in
-            guard let e = t.evento(s, 15, 0, 0)?.takeRetainedValue() else { return nil } // 15 = temperatura
-            let v = t.valor(e, 15 << 16)
-            return (1.0...130.0).contains(v) ? v : nil
-        }
-        return graus.isEmpty ? nil : graus.reduce(0, +) / Double(graus.count)
+        let g = termometros?.nucleos.compactMap(graus) ?? []
+        return g.isEmpty ? nil : g.reduce(0, +) / Double(g.count)
     }
 }
 
@@ -1095,6 +1177,7 @@ struct Painel: View {
             VStack(spacing: 4) { ForEach(Modo.allCases) { linha($0) } }
             situacao
             maquina
+            if c.uso.capacidadeBateria != nil || c.uso.ciclos != nil { saudeBateria }
             Divider()
             opcoes
             if !c.diario.isEmpty {
@@ -1248,19 +1331,71 @@ struct Painel: View {
         }
     }
 
-    private func medida(_ titulo: String, _ icone: String, fracao: Double? = nil, _ valor: String) -> some View {
+    /// Saúde da bateria: capacidade, ciclos, temperatura, o que pode viciar agora e dicas.
+    private var saudeBateria: some View {
+        let u = c.uso
+        return VStack(alignment: .leading, spacing: 5) {
+            Text("SAÚDE DA BATERIA").font(.system(size: 10, weight: .semibold)).foregroundStyle(.secondary)
+            if let cap = u.capacidadeBateria {
+                // 100% é bateria nova; perto de 80% a Apple já recomenda trocar
+                medida("Capacidade", "battery.100", fracao: cap / 100,
+                       cor: Color(hue: 0.33 * min(1, max(0, (cap - 70) / 30)), saturation: 0.75, brightness: 0.85),
+                       "\(Int(cap.rounded(.up)))% da original") // os Ajustes do Sistema arredondam pra cima
+            }
+            if let ciclos = u.ciclos {
+                medida("Ciclos", "arrow.triangle.2.circlepath", fracao: Double(ciclos) / Double(u.ciclosProjeto),
+                       "\(ciclos) de \(u.ciclosProjeto)")
+            }
+            if let t = u.tempBateria {
+                medida("Calor", "thermometer.medium",
+                       "\(Int(t.rounded())) °C · \(t >= 42 ? "muito quente" : t >= 38 ? "quente" : "normal")\(u.carregando ? " · carregando" : "")")
+            }
+            ForEach(c.cuidados) { cuidado in
+                Label {
+                    Text(cuidado.texto).fixedSize(horizontal: false, vertical: true)
+                } icon: {
+                    Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
+                }
+                .font(.system(size: 11))
+                .padding(8)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(RoundedRectangle(cornerRadius: 8).fill(Color.orange.opacity(0.12)))
+            }
+            DisclosureGroup("Como não viciar a bateria") {
+                VStack(alignment: .leading, spacing: 4) {
+                    dica("Calor é o pior inimigo: nada de cama, colo, sol ou carro fechado.")
+                    dica("Ficar sempre em 100% na tomada cansa a bateria. Deixe o Carregamento Otimizado ligado.")
+                    dica("Evite chegar perto de zero. O melhor é ficar entre 20% e 80%.")
+                    dica("Não precisa descarregar até o fim pra \"não viciar\": bateria de lítio não tem memória.")
+                }
+                .padding(.top, 4)
+            }
+            .font(.system(size: 11))
+        }
+    }
+
+    private func dica(_ texto: String) -> some View {
+        HStack(alignment: .top, spacing: 6) {
+            Text("•").foregroundStyle(.secondary)
+            Text(texto).fixedSize(horizontal: false, vertical: true)
+        }
+        .font(.system(size: 11))
+    }
+
+    /// Linha com título, barra (opcional) e valor. A barra vai do verde ao vermelho com a carga, se `cor` não vier.
+    private func medida(_ titulo: String, _ icone: String, fracao: Double? = nil, cor: Color? = nil, _ valor: String) -> some View {
         HStack(spacing: 8) {
             Image(systemName: icone).font(.system(size: 11)).foregroundStyle(.secondary).frame(width: 16)
-            Text(titulo).font(.system(size: 11.5)).frame(width: 56, alignment: .leading)
+            Text(titulo).font(.system(size: 11.5)).frame(width: 72, alignment: .leading)
             if let f = fracao.map({ min(1, max(0, $0)) }) {
                 GeometryReader { g in
                     ZStack(alignment: .leading) {
                         Capsule().fill(Color.primary.opacity(0.08))
-                        Capsule().fill(Color(hue: 0.33 * (1 - f), saturation: 0.75, brightness: 0.85))
+                        Capsule().fill(cor ?? Color(hue: 0.33 * (1 - f), saturation: 0.75, brightness: 0.85))
                             .frame(width: max(4, g.size.width * f))
                     }
                 }
-                .frame(width: 92, height: 5)
+                .frame(width: 80, height: 5)
             }
             Spacer(minLength: 4)
             Text(valor).font(.system(size: 11, weight: .medium)).monospacedDigit().foregroundStyle(.secondary).lineLimit(1)
@@ -1304,17 +1439,23 @@ struct Painel: View {
         .background(Capsule().fill(cor.opacity(0.18)))
     }
 
+    /// Ajustes ficam recolhidos: o painel cabe em tela pequena e quase ninguém mexe neles todo dia.
     private var opcoes: some View {
-        VStack(alignment: .leading, spacing: 7) {
-            opcao("Travar a tela ao fechar acordado", "lock.fill", $c.travarAoFechar)
-            opcao("Piar ao fechar acordado (hu-hu)", "speaker.wave.2.fill", $c.piar)
-            opcao("Cafezinho: a tela não apaga sozinha", "cup.and.saucer.fill", $c.cafezinho)
-            opcao("Dormir se o Mac esquentar demais", "flame.fill", $c.guardaCalor)
-            HStack {
-                rotulo("Dormir se a bateria chegar a \(c.bateriaMin)%", "battery.25")
-                Spacer()
-                Stepper("", value: $c.bateriaMin, in: 5...50, step: 5).labelsHidden()
+        DisclosureGroup(isExpanded: $c.ajustesAbertos) {
+            VStack(alignment: .leading, spacing: 7) {
+                opcao("Travar a tela ao fechar acordado", "lock.fill", $c.travarAoFechar)
+                opcao("Piar ao fechar acordado (hu-hu)", "speaker.wave.2.fill", $c.piar)
+                opcao("Avisar o que pode viciar a bateria", "bell.badge.fill", $c.avisosBateria)
+                opcao("Dormir se o Mac esquentar demais", "flame.fill", $c.guardaCalor)
+                HStack {
+                    rotulo("Dormir se a bateria chegar a \(c.bateriaMin)%", "battery.25")
+                    Spacer()
+                    Stepper("", value: $c.bateriaMin, in: 5...50, step: 5).labelsHidden()
+                }
             }
+            .padding(.top, 6)
+        } label: {
+            Text("AJUSTES").font(.system(size: 10, weight: .semibold)).foregroundStyle(.secondary)
         }
     }
 
@@ -1351,6 +1492,11 @@ struct Painel: View {
         HStack(spacing: 8) {
             Button { c.dormirJa() } label: { Label("Dormir agora", systemImage: "moon.fill") }
             Button { c.apagarTela() } label: { Label("Apagar tela", systemImage: "display") }
+            Button { c.cafezinho.toggle() } label: {
+                Image(systemName: c.cafezinho ? "cup.and.saucer.fill" : "cup.and.saucer")
+                    .foregroundStyle(c.cafezinho ? Color.accentColor : Color.secondary)
+            }
+            .help(c.cafezinho ? "Cafezinho ligado: a tela não apaga sozinha" : "Cafezinho: não deixar a tela apagar sozinha")
             Spacer()
             Menu {
                 if #available(macOS 13.0, *) {
@@ -1614,10 +1760,28 @@ enum Teste {
             "battery.100", "battery.75", "battery.50", "battery.25", "battery.0", "powerplug.fill", "thermometer",
             "thermometer.low", "thermometer.medium", "thermometer.high", "display", "cup.and.saucer.fill",
             "lock.fill", "speaker.wave.2.fill", "flame.fill", "key.fill", "checkmark.circle.fill", "moon.fill", "ellipsis.circle",
-            "cpu", "memorychip", "internaldrive", "network",
+            "cpu", "memorychip", "internaldrive", "network", "cup.and.saucer", "bell.badge.fill", "battery.100",
+            "arrow.triangle.2.circlepath", "exclamationmark.triangle.fill",
         ]
         let faltando = simbolos.filter { NSImage(systemSymbolName: $0, accessibilityDescription: nil) == nil }
         confere(faltando.isEmpty, "todos os ícones existem neste macOS" + (faltando.isEmpty ? "" : ", faltam: \(faltando)"))
+
+        print("Cuidados com a bateria")
+        func cs(_ nivel: Int? = 50, tomada: Bool = false, carregando: Bool = false, temp: Double? = 30, cap: Double? = 97,
+                ciclos: Int? = 100, cheiaHa: TimeInterval = 0) -> [String] {
+            Coruja.cuidados(nivel: nivel, naTomada: tomada, carregando: carregando, temp: temp, capacidade: cap,
+                            ciclos: ciclos, ciclosProjeto: 1000, cheiaHa: cheiaHa).map(\.id)
+        }
+        confere(cs().isEmpty, "bateria de boa: nenhum alerta")
+        confere(cs(tomada: true, carregando: true, temp: 39) == ["quente-carregando"], "quente carregando avisa")
+        confere(cs(tomada: true, carregando: true, temp: 36).isEmpty, "morna carregando não incomoda")
+        confere(cs(temp: 43) == ["quente"], "muito quente avisa")
+        confere(cs(100, tomada: true, cheiaHa: 7 * 3600) == ["cheia"], "horas em 100% na tomada avisa")
+        confere(cs(100, tomada: true, cheiaHa: 3600).isEmpty, "pouco tempo em 100% não avisa")
+        confere(cs(8) == ["quase-zero"], "quase zero avisa")
+        confere(cs(8, tomada: true).isEmpty, "quase zero já na tomada não avisa")
+        confere(cs(cap: 78) == ["gasta"], "capacidade abaixo de 80% avisa")
+        confere(cs(ciclos: 950) == ["ciclos"], "ciclos perto do limite avisa")
 
         print("Atualização")
         let k = Curve25519.Signing.PrivateKey()
@@ -1653,6 +1817,8 @@ enum Teste {
         print("  CPU: \(u.cpu.map { "\(Int(($0 * 100).rounded()))%" } ?? "?")   memória: \(Fmt.memoria(u.memoriaUsada, de: u.memoriaTotal))   disco: \(u.discoLivre.map { Fmt.bytes($0) } ?? "?") livres")
         print("  rede: ↓ \(Fmt.taxa(u.redeDesce)) ↑ \(Fmt.taxa(u.redeSobe))   disco: lendo \(Fmt.taxa(u.discoLe)), gravando \(Fmt.taxa(u.discoGrava))   temperatura: \(u.temperatura.map { "\(Int($0.rounded()))°C" } ?? "indisponível")")
         confere(u.cpu != nil && u.memoriaUsada != nil && u.discoLivre != nil, "mini monitor lê CPU, memória e disco")
+        print("  bateria: capacidade \(u.capacidadeBateria.map { "\(Int($0.rounded(.up)))%" } ?? "?") · \(u.ciclos.map(String.init) ?? "?") de \(u.ciclosProjeto) ciclos · \(u.tempBateria.map { "\(Int($0.rounded())) °C" } ?? "temperatura ?") · carregando: \(u.carregando ? "sim" : "não")")
+        if l.bateria != nil { confere(u.capacidadeBateria != nil && u.ciclos != nil, "lê a saúde da bateria") }
         print(falhas == 0 ? "Tudo certo." : "\(falhas) falha(s).")
         return falhas
     }

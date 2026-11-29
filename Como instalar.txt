@@ -22,8 +22,9 @@ COMO INSTALAR
 
 O QUE APARECE NO PAINEL
 
-Modos de tampa, bateria e temperatura coloridas, e um mini Monitor de Atividade
-(CPU, memória, disco e rede).
+Modos de tampa, bateria e temperatura coloridas, um mini Monitor de Atividade
+(CPU, memória, disco e rede) e a saúde da bateria, com aviso quando algo pode
+viciar ela (calor, horas em 100% na tomada, chegar perto de zero).
 
 ATUALIZAÇÕES
 

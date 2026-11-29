@@ -65,10 +65,22 @@ Clique na coruja pra abrir o painel:
 - **Tela travada:** quando você fecha a tampa com o Mac ligado, a tela é travada. Ninguém abre e usa.
 - **Fechou a Coruja, voltou ao normal:** sair do app devolve o comportamento padrão do Mac.
 
+### Saúde da bateria
+
+A coruja mostra quanto a bateria ainda guarda do que guardava nova (o mesmo número de "Capacidade Máxima" dos Ajustes do Sistema), quantos ciclos de carga ela já fez e a temperatura dela.
+
+E avisa quando está acontecendo alguma coisa que vicia a bateria:
+
+- **Calor:** bateria quente carregando (38 °C ou mais) ou muito quente (42 °C ou mais).
+- **Sempre cheia:** horas seguidas em 100% na tomada.
+- **Quase zero:** chegou a 10% fora da tomada.
+
+O aviso aparece no painel e vira notificação, no máximo uma a cada 6 horas de cada tipo. Dá pra desligar as notificações em **Ajustes**. O painel também tem umas dicas rápidas de como não viciar a bateria.
+
 ### Extras
 
 - **"Hu-hu":** um piado quando você fecha a tampa e o Mac fica ligado. Assim você tem certeza sem precisar abrir.
-- **Cafezinho:** impede a tela de apagar sozinha. Bom pra apresentação e pra ler sem mexer no mouse.
+- **Cafezinho** (o botão da xícara, no rodapé do painel): impede a tela de apagar sozinha. Bom pra apresentação e pra ler sem mexer no mouse.
 - **Máquina agora:** um Monitor de Atividade de bolso, com CPU, memória, disco, rede e temperatura.
 - **Diário da tampa:** quanto tempo ela ficou fechada, quanto de bateria foi e se o Mac dormiu.
 - **Atualiza sozinha:** quando sai uma versão nova, a coruja baixa, troca e reabre. Você não precisa fazer nada.
@@ -105,6 +117,12 @@ O macOS só deixa mudar o que acontece ao fechar a tampa com permissão de admin
 <summary><b>Deixar o Mac ligado de tampa fechada faz mal?</b></summary>
 
 Não, desde que ele tenha como esfriar. É por isso que a coruja deixa o Mac dormir sozinha se ele esquentar demais ou se a bateria estiver acabando. Mesmo assim, evite deixar ligado dentro de mochila ou embaixo de coberta.
+</details>
+
+<details>
+<summary><b>Preciso descarregar a bateria até o fim pra ela não viciar?</b></summary>
+
+Não. Isso valia pras baterias antigas, de níquel. As de lítio, como a do MacBook, não têm esse "vício". O que gasta de verdade é calor, passar muito tempo em 100% e chegar perto de zero com frequência. A coruja avisa quando alguma dessas coisas está acontecendo.
 </details>
 
 <details>
