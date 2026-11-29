@@ -29,9 +29,19 @@ final class Janela: NSObject, NSWindowDelegate {
         Coruja.shared.lerAjustesWindows()
         Coruja.shared.historico = Historico.ler(dias: 7)
         Mural.shared.atualizar()
+        let ativaComoBarra = NSApp.isActive && NSApp.activationPolicy() != .regular
         NSApp.setActivationPolicy(.regular) // com a janela aberta, a coruja aparece no Dock e no ⌘Tab
-        NSApp.activate(ignoringOtherApps: true)
         janela?.makeKeyAndOrderFront(nil)
+        guard ativaComoBarra else { return NSApp.activate(ignoringOtherApps: true) }
+        // Veio do ⤢ do painel: a coruja já estava ativa como app de barra, e aí o macOS deixa o menu lá de cima
+        // com o app de antes (Claude, Chrome...). Passar o foco pelo Dock e voltar faz o menu vir pra coruja.
+        NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.dock").first?.activate(options: [])
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
+            principal {
+                NSApp.activate(ignoringOtherApps: true)
+                Janela.shared.janela?.makeKeyAndOrderFront(nil)
+            }
+        }
     }
 
     func windowWillClose(_ notification: Notification) {
