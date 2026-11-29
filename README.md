@@ -1,95 +1,167 @@
-# Coruja SBRLogic 🦉
+<p align="center">
+  <img src="docs/icone.png" width="128" alt="Ícone da Coruja SBRLogic: uma coruja num galho, de noite">
+</p>
 
-App de barra de menu pro Mac que decide o que acontece quando você fecha a tampa: o Mac dorme (padrão) ou continua ligado.
+<h1 align="center">Coruja SBRLogic</h1>
 
-A coruja na barra mostra a resposta de bate-pronto. **Olho aberto:** pode fechar a tampa que o Mac segue ligado. **Olho fechado:** fechou, dormiu.
+<p align="center">
+  Decide se o seu Mac dorme ou continua ligado quando você fecha a tampa.<br>
+  Num clique, na barra de menu, sem precisar de Terminal.
+</p>
 
-## Modos
+<p align="center">
+  <a href="https://github.com/SBRLogic/coruja-sbrlogic/releases/latest/download/Coruja-SBRLogic.dmg"><b>⬇️ Baixar a Coruja</b></a><br>
+  <sub>Grátis · macOS 12 ou mais novo · MacBooks de 2015 pra cá, Intel ou Apple Silicon</sub>
+</p>
 
-| Modo | O que faz |
+---
+
+## Por que ela existe
+
+Quem chega no Mac vindo do Windows leva um susto: **fechou a tampa, o Mac dorme.** O download para, a música para, a planilha que estava processando para, a chamada cai.
+
+No Windows tem uma opção clara pra isso ("ao fechar a tampa: não fazer nada"). No Mac, não. O único jeito é um comando escondido no Terminal, que quase ninguém conhece:
+
+```
+sudo pmset -a disablesleep 1
+```
+
+E ele tem uma pegadinha: se você esquecer ligado, o Mac continua sem dormir de tampa fechada, até dentro da mochila, esquentando e gastando bateria.
+
+A Coruja nasceu dessa dificuldade de quem está começando no Mac. Ela coloca essa escolha num botão e cuida pra você não esquecer o Mac ligado sem querer.
+
+## Como ela funciona
+
+Depois de instalada, aparece uma corujinha na barra de menu, lá em cima, perto do relógio. De longe ela já avisa o que vai acontecer se você fechar a tampa:
+
+| | |
 |---|---|
-| Dormir ao fechar | Padrão do macOS. |
-| Ficar acordado | Fecha a tampa e tudo continua rodando: download, dbt, render, música. |
-| Só na tomada | No carregador fica ligado. Tirou da tomada, volta a dormir. |
-| Por um tempo | 30 min, 1 h, 2 h ou 4 h. Acabou o tempo, o Mac dorme sozinho, mesmo de tampa fechada. |
-| Até um processo terminar | Você escolhe um processo pesado (ex.: `dbt run`). Quando ele termina, o Mac dorme. |
+| <img src="docs/barra-acordada.png" width="44" alt="Coruja de olhos abertos"> | **Olho aberto:** pode fechar a tampa que o Mac continua ligado. |
+| <img src="docs/barra-dormindo.png" width="44" alt="Coruja de olhos fechados"> | **Olho fechado:** fechou a tampa, o Mac dorme (o normal do Mac). |
 
-## Proteções
+Clique na coruja pra abrir o painel:
 
-- Bateria chegou no limite (15%, dá pra mudar) fora da tomada: volta a dormir.
-- Mac esquentou (estado térmico sério): volta a dormir. É isso que salva o Mac esquecido ligado na mochila.
-- Se a tampa já estava fechada quando uma proteção dispara, ou quando o tempo ou o processo acabam, ele manda o Mac dormir na hora.
-- Saiu do app, o Mac volta ao sono normal. Ninguém fica de tampa fechada sem a coruja olhando.
-- Trava a tela quando você fecha a tampa com o Mac ligado (dá pra desligar).
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/painel-escuro.png">
+    <img src="docs/painel-claro.png" width="330" alt="Painel da Coruja: modos, bateria, temperatura, monitor da máquina e opções">
+  </picture>
+</p>
 
-## Extras
+### Os modos
 
-- **Piado:** um "hu-huuu" quando você fecha a tampa e o Mac fica ligado, pra você saber sem abrir. O som é sintetizado na hora, não tem arquivo.
-- **Cafezinho:** impede a tela de apagar sozinha, o mesmo que o KeepingYouAwake fazia. Fica lembrado mesmo depois de reiniciar.
-- **Diário da tampa:** quanto tempo ficou fechada, quanto de bateria foi e se dormiu. Ao abrir a tampa chega uma notificação com o resumo.
-- **Monitor externo + tomada:** o próprio macOS já fica ligado de tampa fechada. A coruja só avisa.
-- **Atualiza sozinha:** ao abrir e uma vez por dia, confere a release mais nova no GitHub. Se tiver versão nova, baixa, confere a assinatura, troca o app e reabre. Dá pra forçar em ⋯ → Procurar atualização.
-- **Máquina agora:** um Monitor de Atividade de bolso no painel, com CPU, memória, disco (espaço livre e, passando o mouse, leitura e gravação) e rede. A temperatura em graus aparece junto do estado térmico quando o Mac deixa ler os sensores.
+| Modo | Quando usar |
+|---|---|
+| **Dormir ao fechar** | O jeito normal do Mac. |
+| **Ficar acordado** | Você vai fechar a tampa, mas quer que tudo continue: download, música, um programa trabalhando. |
+| **Só na tomada** | Ligado quando está no carregador. Tirou da tomada, volta a dormir. |
+| **Por um tempo** | 30 min, 1 h, 2 h ou 4 h. Acabou o tempo, o Mac dorme sozinho, mesmo de tampa fechada. |
+| **Até um processo terminar** | Você escolhe o programa que está trabalhando (um vídeo exportando, um download, um script). Quando ele termina, o Mac dorme. |
 
-## Como funciona por baixo
+### As proteções, que já vêm ligadas
 
-Sem monitor externo, o único jeito de o macOS não dormir de tampa fechada é `pmset disablesleep 1`, e isso exige root (`caffeinate` não segura tampa fechada).
+- **Bateria acabando:** chegou no limite (15%, dá pra mudar) fora da tomada, a coruja deixa o Mac dormir.
+- **Mac esquentando:** se ele ficar quente demais, por exemplo fechado numa mochila, ela deixa dormir pra esfriar.
+- **Tela travada:** quando você fecha a tampa com o Mac ligado, a tela é travada. Ninguém abre e usa.
+- **Fechou a Coruja, voltou ao normal:** sair do app devolve o comportamento padrão do Mac.
 
-Na primeira vez que você troca de modo, o app pede a senha de admin na janela do próprio macOS e cria `/etc/sudoers.d/coruja`, que libera **só** estes dois comandos pro seu usuário, sem senha:
+### Extras
+
+- **"Hu-hu":** um piado quando você fecha a tampa e o Mac fica ligado. Assim você tem certeza sem precisar abrir.
+- **Cafezinho:** impede a tela de apagar sozinha. Bom pra apresentação e pra ler sem mexer no mouse.
+- **Máquina agora:** um Monitor de Atividade de bolso, com CPU, memória, disco, rede e temperatura.
+- **Diário da tampa:** quanto tempo ela ficou fechada, quanto de bateria foi e se o Mac dormiu.
+- **Atualiza sozinha:** quando sai uma versão nova, a coruja baixa, troca e reabre. Você não precisa fazer nada.
+
+## Como instalar (passo a passo)
+
+1. **Baixe** o arquivo [Coruja-SBRLogic.dmg](https://github.com/SBRLogic/coruja-sbrlogic/releases/latest/download/Coruja-SBRLogic.dmg). Ele vai pra pasta Downloads.
+2. **Abra** o arquivo baixado. Aparece uma janela com a coruja e um atalho pra pasta Aplicativos.
+3. **Arraste** a coruja pra cima do atalho Aplicativos.
+4. **Abra a coruja:** no Finder, menu **Ir > Aplicativos**, e dois cliques na Coruja SBRLogic.
+5. **Na primeira vez, o Mac vai bloquear.** Aparece um aviso dizendo que a Apple não conseguiu verificar o app. Isso acontece com qualquer app que não vem da App Store e não é de um desenvolvedor pago da Apple. Feche o aviso (botão **Concluído** ou **OK**, nunca "Mover para o Lixo") e:
+   - **macOS 13 ou mais novo:** abra **Ajustes do Sistema > Privacidade e Segurança**, role até o fim e clique em **Abrir Mesmo Assim**.
+   - **macOS 12:** abra **Preferências do Sistema > Segurança e Privacidade > Geral** e clique em **Abrir Mesmo Assim**.
+
+   Confirme com a sua senha. Isso só acontece uma vez.
+6. **Procure a coruja na barra de menu**, lá em cima, perto do relógio, e clique nela.
+7. **Na primeira vez que você trocar de modo, ela pede a senha de administrador**, a mesma que você usa pra instalar programas. É normal: o macOS só deixa mexer no sono do Mac com essa permissão. Nas perguntas abaixo tem exatamente o que ela libera.
+
+## Perguntas comuns
+
+<details>
+<summary><b>Instalei e não estou vendo a coruja na barra de menu.</b></summary>
+
+Nos MacBooks com o "entalhe" da câmera no meio da tela, quando há muitos ícones na barra, alguns ficam escondidos atrás dele. Feche apps da barra que você não usa, ou segure a tecla ⌘ (Command) e arraste os ícones pra mudar de lugar.
+</details>
+
+<details>
+<summary><b>Por que ela pede a minha senha? É seguro?</b></summary>
+
+O macOS só deixa mudar o que acontece ao fechar a tampa com permissão de administrador. A coruja cria uma regra que libera, pro seu usuário, só os dois comandos que ela usa: `pmset -a disablesleep 0` e `pmset -a disablesleep 1`. Nada além disso. Dá pra remover quando quiser em **⋯ > Remover autorização do sistema**. E o código está todo aqui, aberto, pra qualquer um conferir.
+</details>
+
+<details>
+<summary><b>Deixar o Mac ligado de tampa fechada faz mal?</b></summary>
+
+Não, desde que ele tenha como esfriar. É por isso que a coruja deixa o Mac dormir sozinha se ele esquentar demais ou se a bateria estiver acabando. Mesmo assim, evite deixar ligado dentro de mochila ou embaixo de coberta.
+</details>
+
+<details>
+<summary><b>Uso monitor externo e o Mac já ficava ligado de tampa fechada.</b></summary>
+
+Com monitor externo e carregador ligados, o próprio macOS já mantém o Mac ligado (a coruja mostra "Modo monitor"). Ela faz diferença quando você está sem monitor ou na bateria.
+</details>
+
+<details>
+<summary><b>Como fazer a coruja abrir sempre que eu ligar o Mac?</b></summary>
+
+Clique na coruja > **⋯ > Abrir no login**. No macOS 12, adicione em **Preferências do Sistema > Usuários e Grupos > Itens de Início**.
+</details>
+
+<details>
+<summary><b>Como desinstalar?</b></summary>
+
+1. Clique na coruja > **⋯ > Remover autorização do sistema**.
+2. **⋯ > Sair**.
+3. Arraste a Coruja SBRLogic da pasta Aplicativos pro Lixo.
+</details>
+
+<details>
+<summary><b>O Mac parou de dormir ao fechar a tampa e a coruja não está aberta.</b></summary>
+
+Abra a coruja e escolha **Dormir ao fechar**, ou saia dela pelo **⋯ > Sair**, que também devolve o normal. Se preferir, abra o app **Terminal** e rode o comando abaixo (ele pede a sua senha):
 
 ```
-/usr/bin/pmset -a disablesleep 0
-/usr/bin/pmset -a disablesleep 1
-```
-
-Pra remover: menu ⋯ → Remover autorização (ou `sudo rm /etc/sudoers.d/coruja`).
-
-A tampa é lida direto do kernel (`AppleClamshellState` no IORegistry, com aviso na hora em que abre ou fecha). Bateria vem do IOPowerSources e temperatura do `ProcessInfo.thermalState`. Nada sai do Mac.
-
-## Build
-
-Precisa só das Command Line Tools (`swiftc`). Sem Xcode e sem dependências: é um arquivo Swift só.
-Roda do macOS 12 (Monterey) em diante, em Mac Intel e Apple Silicon: todo MacBook de 2015 pra cá.
-
-```bash
-./build.sh
-```
-
-```bash
-./build.sh instalar
-```
-
-```bash
-"build/Coruja SBRLogic.app/Contents/MacOS/Coruja" --teste
-```
-
-```bash
-./build.sh pacote
-```
-
-O primeiro só compila em `build/`. O segundo compila, instala em `~/Applications` e abre. O terceiro roda os testes da regra e mostra o que os sensores estão lendo; não mexe no sono. O quarto gera o `.dmg` universal em `dist/`, pronto pra mandar pra alguém.
-
-## Publicar uma versão nova
-
-1. No `Info.plist`, suba `CFBundleShortVersionString` (ex.: 1.3) e `CFBundleVersion` (o número de build, sempre maior que o anterior).
-2. Rode:
-
-```bash
-./build.sh publicar "o que mudou"
-```
-
-Ele compila pra Intel e Apple Silicon, gera o `.dmg`, assina o `.zip` e cria a release no GitHub. Quem já tem a coruja recebe sozinho em até um dia.
-
-A assinatura usa uma chave Ed25519 guardada no Keychain (item `coruja-sbrlogic`). O app só instala o que foi assinado com ela, então nem quem mexer no GitHub consegue empurrar um app falso. **Guarde um backup dessa chave** num gerenciador de senhas: sem ela, nenhuma versão nova é aceita por quem já instalou. Pra ver a chave:
-
-```bash
-security find-generic-password -s coruja-sbrlogic -a assinatura -w
-```
-
-## Se der ruim
-
-O Mac não dorme mais ao fechar a tampa e a coruja não está aberta:
-
-```bash
 sudo pmset -a disablesleep 0
 ```
+</details>
+
+## Pra quem quer olhar o código
+
+A Coruja é um arquivo Swift só ([Coruja.swift](Coruja.swift)), sem bibliotecas de terceiros. Não precisa de Xcode: bastam as ferramentas de linha de comando da Apple (`xcode-select --install`).
+
+```bash
+./build.sh            # compila em build/
+./build.sh instalar   # compila, instala em ~/Applications e abre
+./build.sh pacote     # gera o .dmg universal (Intel + Apple Silicon) em dist/
+"build/Coruja SBRLogic.app/Contents/MacOS/Coruja" --teste   # testes e leitura dos sensores, sem mexer no sono
+```
+
+Por dentro:
+
+- **Tampa:** lida do kernel (`AppleClamshellState` no IORegistry), com aviso na hora em que abre ou fecha.
+- **Manter ligado de tampa fechada:** `pmset disablesleep`, liberado em `/etc/sudoers.d/coruja` só pra esses dois comandos. O `caffeinate` não serve, porque não segura tampa fechada.
+- **Bateria, temperatura e máquina:** IOPowerSources, estado térmico do macOS, sensores de temperatura do Apple Silicon e contadores do sistema (CPU, memória, disco e rede).
+- **Atualizações:** cada versão publicada tem um `coruja.json` e um `.zip` assinado com Ed25519. O app só instala o que confere com a chave pública embutida no código. A chave privada fica só com a SBRLogic, então ninguém publica uma versão falsa.
+
+### Publicar uma versão (só quem tem a chave)
+
+1. Suba `CFBundleShortVersionString` e `CFBundleVersion` no `Info.plist`.
+2. Rode `./build.sh publicar "o que mudou"`.
+
+A chave privada fica no Keychain de quem publica (item `coruja-sbrlogic`). Guarde um backup dela num gerenciador de senhas: sem ela, nenhuma versão nova é aceita por quem já instalou.
+
+## Direitos
+
+© 2026 SBRLogic. O código está aberto pra leitura, pra qualquer pessoa conferir como a coruja funciona. Não há licença de reuso: copiar, modificar ou redistribuir o código precisa de autorização da SBRLogic. Baixar e usar o app é livre e gratuito.

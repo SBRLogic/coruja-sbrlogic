@@ -1662,6 +1662,9 @@ enum Previa {
     /// Renderiza o painel em PNG (claro e escuro) sem precisar abrir o app.
     @MainActor static func salvar(em pasta: String) {
         _ = NSApplication.shared
+        _ = Coruja.shared
+        Thread.sleep(forTimeInterval: 1.5) // CPU e rede precisam de duas medidas pra virar número
+        Coruja.shared.tick()
         for (nome, aparencia) in [("claro", NSAppearance.Name.aqua), ("escuro", NSAppearance.Name.darkAqua)] {
             let v = NSHostingView(rootView: Painel(c: Coruja.shared).background(Color(nsColor: .windowBackgroundColor)))
             v.appearance = NSAppearance(named: aparencia)
