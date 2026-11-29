@@ -853,7 +853,7 @@ struct CartaoTempo: View {
 
 // MARK: - Pagamento do Pro (Pix ou cartão)
 
-/// Um pagamento gerado pelo servidor (Firebase), esperando cair: Pix (QR code e copia-e-cola) ou cartão (link da Efí).
+/// Um pagamento gerado pelo servidor da SBRLogic, esperando cair: Pix (QR code e copia-e-cola) ou cartão (link da Efí).
 struct CobrancaPix {
     let txid: String
     let valor: String
