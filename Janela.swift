@@ -985,8 +985,18 @@ final class Contas: NSObject, ObservableObject, ASWebAuthenticationPresentationC
         func valor(_ nome: String) -> String? { itens.first { $0.name == nome }?.value }
         guard erro == nil, valor("state") == estado, let codigo = valor("code") else {
             conectando = nil
-            if (erro as? ASWebAuthenticationSessionError)?.code == .canceledLogin { return } // fechou a janela do login
-            aviso = "O \(p.nome) não liberou a conexão" + (valor("error_description").map { ": " + String($0.prefix(160)) } ?? ".")
+            if (erro as? ASWebAuthenticationSessionError)?.code == .canceledLogin {
+                // Quando bloqueia uma conta que ainda não foi liberada, o Google não volta pro app: a pessoa só fecha a janela.
+                if p == .gmail {
+                    aviso = "Fechou o login do Gmail? Se o Google mostrou \"Acesso bloqueado\", o Gmail na Coruja ainda está em liberação no Google. Por enquanto, use o Outlook."
+                }
+                return
+            }
+            let descricao = valor("error_description") ?? ""
+            let codigoErro = descricao.range(of: #"AADSTS\d+"#, options: .regularExpression).map { " (\(descricao[$0]))" } ?? ""
+            aviso = p == .outlook
+                ? "O Outlook não liberou a conexão\(codigoErro). Em conta de empresa, o TI pode precisar aprovar a Coruja; conta pessoal (Outlook.com, Hotmail) funciona direto."
+                : "O Gmail não liberou a conexão. Tente de novo e marque as duas caixas de permissão."
             return
         }
         pedirToken(p, ["grant_type": "authorization_code", "code": codigo, "redirect_uri": p.retorno, "code_verifier": verificador]) { ok, _ in
@@ -1029,6 +1039,10 @@ final class Contas: NSObject, ObservableObject, ASWebAuthenticationPresentationC
                     let segundos = (j["expires_in"] as? NSNumber)?.doubleValue ?? 3600
                     Contas.shared.acessos[p] = (acesso, Date().addingTimeInterval(segundos - 60))
                     if let chave = j["refresh_token"] as? String { Cofre.gravar(chave, p.rawValue) }
+                    // No Google cada permissão é uma caixa: se a pessoa desmarcou uma, um dos cartões fica sem dado.
+                    if p == .gmail, let escopo = j["scope"] as? String, !(escopo.contains("gmail.readonly") && escopo.contains("calendar.readonly")) {
+                        Contas.shared.aviso = "O Google liberou só parte do acesso. Desconecte o Gmail e conecte de novo marcando as duas caixas."
+                    }
                     pronto(true, false)
                 }
             }
