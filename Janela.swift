@@ -563,7 +563,8 @@ final class Mural: ObservableObject {
             case .tempo: return tempo.map { "\(Previsao.graus($0.temp)) \($0.cidade.components(separatedBy: ",")[0])" }
             case .dolar: return cotacoes.first { $0.codigo == "USD" }.map { "Dólar \(Mural.reais($0.valor)) \(Mural.variacao($0.variacao))" }
             case .agenda:
-                return Contas.shared.eventos.first { !$0.diaTodo && $0.inicio > Date() }.map { "\(Fmt.hora($0.inicio)) \(Mural.curto($0.titulo, 18))" }
+                return Contas.shared.eventos.first { !$0.diaTodo && $0.inicio > Date() }
+                    .map { "\(Contas.quando($0.inicio))\(Fmt.hora($0.inicio)) \(Mural.curto($0.titulo, 16))" }
             case .feriado: return feriados.first.map { "\(Mural.curto($0.nome, 16)) \(Mural.faltam($0.data))" }
             }
         }
@@ -872,7 +873,7 @@ enum CartaoID: String, CaseIterable {
 
     var titulo: String {
         switch self {
-        case .agenda: "Agenda do dia"
+        case .agenda: "Agenda"
         case .emails: "E-mails principais"
         case .lembretes: "Lembretes"
         case .feriados: "Feriados"
@@ -1056,6 +1057,7 @@ struct Email: Identifiable {
     let assunto: String
     let data: Date
     let link: URL?
+    let lido: Bool
 }
 
 struct Evento: Identifiable {
@@ -1285,12 +1287,12 @@ final class Contas: NSObject, ObservableObject, ASWebAuthenticationPresentationC
         if aviso == nil { aviso = "Não consegui falar com o \(p.nome) agora. Tento de novo quando você abrir a janela." }
     }
 
-    /// Não lidos da caixa Destaques (se a conta não tiver Destaques, todos os não lidos da caixa de entrada).
+    /// Os mais recentes da caixa Destaques, com os não lidos marcados (sem Destaques na conta, a caixa de entrada toda).
     private func emailsOutlook(destaques: Bool = true) {
-        var filtro = "receivedDateTime ge 2000-01-01T00:00:00Z and isRead eq false" // o Graph pede o campo do $orderby no $filter
+        var filtro = "receivedDateTime ge 2000-01-01T00:00:00Z" // o Graph pede o campo do $orderby no $filter
         if destaques { filtro += " and inferenceClassification eq 'focused'" }
         let url = Contas.endereco("https://graph.microsoft.com/v1.0/me/mailFolders/inbox/messages", [
-            ("$top", "10"), ("$select", "subject,from,receivedDateTime,webLink"), ("$filter", filtro), ("$orderby", "receivedDateTime desc"),
+            ("$top", "8"), ("$select", "subject,from,receivedDateTime,webLink,isRead"), ("$filter", filtro), ("$orderby", "receivedDateTime desc"),
         ])
         pegar(.outlook, url) { j in
             let c = Contas.shared
@@ -1303,15 +1305,18 @@ final class Contas: NSObject, ObservableObject, ASWebAuthenticationPresentationC
                              de: Contas.texto(de?["name"]) ?? Contas.texto(de?["address"]) ?? "",
                              assunto: Contas.texto(m["subject"]) ?? "(sem assunto)",
                              data: Contas.data(m["receivedDateTime"] as? String) ?? Date(),
-                             link: (m["webLink"] as? String).flatMap(URL.init(string:)))
+                             link: (m["webLink"] as? String).flatMap(URL.init(string:)),
+                             lido: m["isRead"] as? Bool ?? true)
             }
         }
     }
 
-    /// Não lidos da aba Principal. A lista só traz os ids: cada e-mail vem num pedido (só cabeçalho).
+    /// Os mais recentes da caixa principal (fora Promoções, Social, Atualizações e Fóruns, com ou sem as abas ligadas),
+    /// com os não lidos marcados. A lista só traz os ids: cada e-mail vem num pedido (só cabeçalho).
     private func emailsGmail() {
         let base = "https://gmail.googleapis.com/gmail/v1/users/me/messages"
-        pegar(.gmail, Contas.endereco(base, [("q", "is:unread in:inbox category:primary"), ("maxResults", "10")])) { j in
+        let busca = "in:inbox -category:promotions -category:social -category:updates -category:forums"
+        pegar(.gmail, Contas.endereco(base, [("q", busca), ("maxResults", "8")])) { j in
             let c = Contas.shared
             guard let j else { return c.falhou(.gmail, caixa: true) }
             let ids = (j["messages"] as? [[String: Any]] ?? []).compactMap { $0["id"] as? String }
@@ -1330,7 +1335,8 @@ final class Contas: NSObject, ObservableObject, ASWebAuthenticationPresentationC
                         achados.append(Email(id: id, provedor: .gmail, de: Contas.remetente(valor("from") ?? ""),
                                              assunto: Contas.texto(valor("subject")) ?? "(sem assunto)",
                                              data: Date(timeIntervalSince1970: (Double(m["internalDate"] as? String ?? "") ?? 0) / 1000),
-                                             link: link.url))
+                                             link: link.url,
+                                             lido: !((m["labelIds"] as? [String])?.contains("UNREAD") ?? false)))
                     }
                     faltam -= 1
                     if faltam == 0 { Contas.shared.caixas[.gmail] = achados }
@@ -1339,10 +1345,10 @@ final class Contas: NSObject, ObservableObject, ASWebAuthenticationPresentationC
         }
     }
 
-    /// Compromissos de hoje, do começo ao fim do dia no fuso do Mac.
+    /// Compromissos de hoje até daqui a 7 dias, no fuso do Mac.
     private func agenda(_ p: Provedor) {
         let inicio = Calendar.current.startOfDay(for: Date())
-        let fim = inicio.addingTimeInterval(86_400)
+        let fim = inicio.addingTimeInterval(7 * 86_400)
         let (de, ate) = (Contas.iso.string(from: inicio), Contas.iso.string(from: fim))
         if p == .outlook {
             let url = Contas.endereco("https://graph.microsoft.com/v1.0/me/calendarView", [
@@ -1439,6 +1445,22 @@ final class Contas: NSObject, ObservableObject, ASWebAuthenticationPresentationC
         if let d = data(c?["dateTime"] as? String) { return (d, false) }
         if let t = c?["date"] as? String, let d = dia(t) { return (d, true) }
         return nil
+    }
+
+    /// "" se for hoje, "amanhã " ou o dia da semana curto ("ter "): pra dizer quando é o compromisso.
+    static func quando(_ d: Date) -> String {
+        let cal = Calendar.current
+        if cal.isDateInToday(d) { return "" }
+        if cal.isDateInTomorrow(d) { return "amanhã " }
+        return d.formatted(.dateTime.weekday(.abbreviated).locale(Locale(identifier: "pt_BR"))).replacingOccurrences(of: ".", with: "") + " "
+    }
+
+    /// Cabeçalho de cada dia na agenda: HOJE, AMANHÃ ou "TERÇA-FEIRA, 1 DE DEZEMBRO".
+    static func rotuloDia(_ d: Date) -> String {
+        let cal = Calendar.current
+        if cal.isDateInToday(d) { return "HOJE" }
+        if cal.isDateInTomorrow(d) { return "AMANHÃ" }
+        return d.formatted(.dateTime.weekday(.wide).day().month(.wide).locale(Locale(identifier: "pt_BR"))).uppercased()
     }
 
     /// "Fulano de Tal <fulano@x.com>" vira "Fulano de Tal".

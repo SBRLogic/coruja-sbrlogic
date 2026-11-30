@@ -108,8 +108,8 @@ O botão ⤢ no canto do painel abre a **Coruja completa**: uma janela, que vai 
 - **Notícias:** manchetes do Google Notícias por tema (Brasil, Mundo, Economia, Esportes, Tecnologia...) e, se quiser, só da sua cidade. Um clique abre a notícia no navegador.
 - **Histórico da bateria:** gráfico de carga e temperatura dos últimos 7 dias. A coruja anota a bateria a cada 15 minutos, no seu Mac, desde que você instala.
 - **Ajustes "Vim do Windows":** rolar igual ao Windows, tocar pra clicar, F1 a F12 como teclas normais, mostrar a extensão dos arquivos e prints numa pasta Capturas.
-- **E-mails principais:** os não lidos da caixa Destaques do Outlook e da aba Principal do Gmail. Um clique abre o e-mail.
-- **Agenda do dia:** os compromissos de hoje do Outlook e do Google Agenda, com o próximo em destaque e o link da reunião a um clique.
+- **E-mails principais:** os mais recentes da caixa Destaques do Outlook e da caixa principal do Gmail, com os não lidos em destaque. Um clique abre o e-mail.
+- **Agenda:** os compromissos dos próximos 7 dias do Outlook e do Google Agenda, separados por dia, com o próximo em destaque e o link da reunião a um clique.
 - **Dinheiro:** dólar, euro e bitcoin com a variação do dia (AwesomeAPI) e Selic, CDI e IPCA de 12 meses, direto do Banco Central.
 - **Feriados:** os próximos feriados nacionais e quantos dias faltam (BrasilAPI).
 - **Lembretes:** uma lista simples das coisas do dia, que fica só no seu Mac.

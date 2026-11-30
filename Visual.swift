@@ -273,7 +273,7 @@ struct Destaques: View {
             if let e = contas.eventos.first(where: { !$0.diaTodo && $0.fim > Date() }) {
                 pilula {
                     Image(systemName: "calendar").foregroundColor(Estilo.ambar)
-                    Text("\(Fmt.hora(e.inicio)) \(Mural.curto(e.titulo, 22))")
+                    Text("\(Contas.quando(e.inicio))\(Fmt.hora(e.inicio)) \(Mural.curto(e.titulo, 20))")
                 }
             } else if let f = m.feriados.first {
                 pilula {
@@ -692,15 +692,19 @@ struct CartaoEmails: View {
         VStack(alignment: .leading, spacing: 10) {
             if contas.contas.isEmpty {
                 SemConta(contas: contas, icone: "envelope.open", titulo: "Seus e-mails que importam",
-                         texto: "Conecte o Outlook ou o Gmail e veja os não lidos da caixa Destaques e da aba Principal.")
+                         texto: "Conecte o Outlook ou o Gmail e veja os mais recentes da caixa principal, com os não lidos em destaque.")
             } else {
                 if let aviso = contas.aviso {
                     Text(aviso).font(Estilo.texto(11.5)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 }
                 if contas.emails.isEmpty {
-                    Vazio(icone: "tray.fill", titulo: contas.carregandoEmails ? "Carregando os e-mails…" : "Caixa em dia",
-                          texto: contas.carregandoEmails ? nil : "Nenhum não lido nos principais.")
+                    Vazio(icone: "tray.fill", titulo: contas.carregandoEmails ? "Carregando os e-mails…" : "Caixa vazia",
+                          texto: contas.carregandoEmails ? nil : "Nada na caixa principal.")
                 } else {
+                    let naoLidos = contas.emails.filter { !$0.lido }.count
+                    Text(naoLidos == 0 ? "TUDO LIDO" : naoLidos == 1 ? "1 NÃO LIDO" : "\(naoLidos) NÃO LIDOS")
+                        .font(Estilo.texto(10, .forte))
+                        .foregroundColor(naoLidos == 0 ? .secondary : Estilo.ambar)
                     VStack(alignment: .leading, spacing: 11) {
                             ForEach(contas.emails.prefix(6)) { e in
                                 Button { if let l = e.link { NSWorkspace.shared.open(l) } } label: {
@@ -712,11 +716,17 @@ struct CartaoEmails: View {
                                             .background(Circle().fill(corDe(e.de)))
                                         VStack(alignment: .leading, spacing: 2) {
                                             HStack {
-                                                Text(e.de).font(Estilo.texto(13, .forte)).lineLimit(1)
+                                                Text(e.de).font(Estilo.texto(13, e.lido ? .medio : .forte))
+                                                    .foregroundColor(e.lido ? .secondary : .primary)
+                                                    .lineLimit(1)
                                                 Spacer(minLength: 6)
+                                                if !e.lido { Circle().fill(Estilo.ambar).frame(width: 7, height: 7) }
                                                 Text(Noticias.haQuanto(e.data) ?? "").font(Estilo.texto(10.5)).foregroundStyle(.secondary)
                                             }
-                                            Text(e.assunto).font(Estilo.texto(12)).foregroundStyle(.secondary).lineLimit(2).multilineTextAlignment(.leading)
+                                            Text(e.assunto).font(Estilo.texto(12, e.lido ? .regular : .medio))
+                                                .foregroundColor(e.lido ? .secondary : .primary)
+                                                .lineLimit(2)
+                                                .multilineTextAlignment(.leading)
                                         }
                                     }
                                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -751,19 +761,28 @@ struct CartaoAgenda: View {
         VStack(alignment: .leading, spacing: 10) {
             if contas.contas.isEmpty {
                 SemConta(contas: contas, icone: "calendar", titulo: "Seu dia num olhar",
-                         texto: "Conecte o Outlook ou o Gmail e veja os compromissos de hoje, com o link da reunião a um clique.")
+                         texto: "Conecte o Outlook ou o Gmail e veja os compromissos da semana, com o link da reunião a um clique.")
             } else {
                 let agora = Date()
-                let proximo = contas.eventos.first { !$0.diaTodo && $0.fim > agora }
+                let lista = Array(contas.eventos.filter { $0.fim > agora }.prefix(8))
+                let proximo = lista.first { !$0.diaTodo }
                 if let aviso = contas.aviso {
                     Text(aviso).font(Estilo.texto(11.5)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 }
-                if contas.eventos.isEmpty {
-                    Vazio(icone: "moon.stars.fill", titulo: contas.carregandoAgenda ? "Carregando a agenda…" : "Agenda livre hoje",
-                          texto: contas.carregandoAgenda ? nil : "Nenhum compromisso até a meia-noite.")
+                if lista.isEmpty {
+                    Vazio(icone: "moon.stars.fill", titulo: contas.carregandoAgenda ? "Carregando a agenda…" : "Semana livre",
+                          texto: contas.carregandoAgenda ? nil : "Nenhum compromisso nos próximos 7 dias.")
                 } else {
                     VStack(alignment: .leading, spacing: 0) {
-                        ForEach(contas.eventos) { e in linha(e, proximo: e.id == proximo?.id, agora: agora) }
+                        ForEach(Array(lista.enumerated()), id: \.element.id) { i, e in
+                            if i == 0 || !Calendar.current.isDate(e.inicio, inSameDayAs: lista[i - 1].inicio) {
+                                Text(Contas.rotuloDia(e.inicio))
+                                    .font(Estilo.texto(10, .forte))
+                                    .foregroundColor(Calendar.current.isDateInToday(e.inicio) ? Estilo.ambar : .secondary)
+                                    .padding(.top, i == 0 ? 0 : 8)
+                            }
+                            linha(e, proximo: e.id == proximo?.id, agora: agora)
+                        }
                     }
                 }
                 RodapeContas(contas: contas)
