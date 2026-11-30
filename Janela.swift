@@ -31,6 +31,7 @@ final class Janela: NSObject, NSWindowDelegate {
         Coruja.shared.lerAjustesWindows()
         Coruja.shared.historico = Historico.ler(dias: 7)
         Mural.shared.atualizar()
+        Mural.shared.revelar()
         let ativaComoBarra = NSApp.isActive && NSApp.activationPolicy() != .regular
         NSApp.setActivationPolicy(.regular) // com a janela aberta, a coruja aparece no Dock e no ⌘Tab
         janela?.makeKeyAndOrderFront(nil)
@@ -56,50 +57,91 @@ final class Janela: NSObject, NSWindowDelegate {
 
 struct TelaCheia: View {
     @ObservedObject var c: Coruja
+    @ObservedObject var m = Mural.shared
+
+    @ViewBuilder private func cartao(_ id: CartaoID) -> some View {
+        Cartao(c: c, id: id) {
+            switch id {
+            case .agenda: CartaoAgenda(contas: Contas.shared)
+            case .emails: CartaoEmails(contas: Contas.shared)
+            case .lembretes: CartaoLembretes(m: Mural.shared)
+            case .feriados: CartaoFeriados(m: Mural.shared)
+            case .dinheiro: CartaoDinheiro(m: Mural.shared)
+            case .tempo: CartaoTempo(m: Mural.shared)
+            case .noticias: CartaoNoticias(m: Mural.shared)
+            case .historico: GraficoBateria(pontos: c.historico).frame(height: 210)
+            case .windows: AjustesWindows(c: c)
+            }
+        }
+    }
 
     var body: some View {
         VStack(spacing: 0) {
             topo
-            Divider()
-            HStack(alignment: .top, spacing: 16) {
-                ScrollView { Painel(c: c, naJanela: true) }
-                    .frame(width: 360)
-                    .background(RoundedRectangle(cornerRadius: 12).fill(Color.primary.opacity(0.03)))
-                VStack(spacing: 16) {
-                    Cartao(c: c, id: "tempo", titulo: "Tempo", icone: "cloud.sun.fill", cresce: false) { CartaoTempo(m: Mural.shared) }
-                    Cartao(c: c, id: "noticias", titulo: "Notícias", icone: "newspaper.fill") { CartaoNoticias(m: Mural.shared) }
-                    Cartao(c: c, id: "emails", titulo: "E-mails principais", icone: "envelope.fill") { CartaoEmails(contas: Contas.shared) }
-                    Cartao(c: c, id: "agenda", titulo: "Agenda do dia", icone: "calendar") { CartaoAgenda(contas: Contas.shared) }
-                }
-                .frame(maxHeight: .infinity, alignment: .top)
-                VStack(spacing: 16) {
-                    Cartao(c: c, id: "historico", titulo: "Histórico da bateria", icone: "chart.line.uptrend.xyaxis") {
-                        GraficoBateria(pontos: c.historico)
+            HStack(alignment: .top, spacing: 18) {
+                ScrollView { Painel(c: c, naJanela: true).padding(.vertical, 6) }
+                    .frame(width: 350)
+                    .vidro(Estilo.ambar)
+                ScrollView {
+                    let (esquerda, direita) = m.colunas
+                    if esquerda.isEmpty {
+                        Vazio(icone: "square.grid.2x2", titulo: "Nenhum cartão na janela",
+                              texto: "Escolha os que quiser no botão Escolher cartões, lá em cima.")
+                            .padding(.top, 40)
                     }
-                    Cartao(c: c, id: "windows", titulo: "Vim do Windows", icone: "laptopcomputer") { AjustesWindows(c: c) }
+                    HStack(alignment: .top, spacing: 16) {
+                        VStack(spacing: 16) {
+                            ForEach(Array(esquerda.enumerated()), id: \.element) { i, id in cartao(id).revelar(m.revelado, ordem: i * 2) }
+                        }
+                        VStack(spacing: 16) {
+                            ForEach(Array(direita.enumerated()), id: \.element) { i, id in cartao(id).revelar(m.revelado, ordem: i * 2 + 1) }
+                        }
+                    }
+                    .padding(.bottom, 8)
                 }
-                .frame(maxHeight: .infinity, alignment: .top)
             }
-            .padding(16)
+            .padding(.horizontal, 20)
+            .padding(.bottom, 18)
         }
+        .background(FundoNoite())
         .frame(minWidth: 1060, minHeight: 740)
         .sheet(isPresented: $c.planosAbertos) { Planos(c: c) }
         .onChange(of: c.pro) { if $0 { Mural.shared.atualizar() } } // acabou de virar Pro: já busca notícias e tempo
     }
 
+    /// Topo: a coruja, "boa noite, Fabio" com hora e dia, os botões e as pílulas com o que importa agora.
     private var topo: some View {
-        HStack(spacing: 12) {
-            Image(nsImage: Desenho.cabecalho(olhosAbertos: c.acordada)).resizable().frame(width: 34, height: 34)
-            VStack(alignment: .leading, spacing: 1) {
-                Text("Coruja SBRLogic").font(.system(size: 17, weight: .bold))
-                Text(situacaoPlano).font(.system(size: 12)).foregroundStyle(venceLogo ? Color.orange : Color.secondary)
+        HStack(alignment: .center, spacing: 16) {
+            Image(nsImage: Desenho.cabecalho(olhosAbertos: c.acordada)).resizable().frame(width: 58, height: 58)
+                .shadow(color: Estilo.ambar.opacity(0.45), radius: 18)
+            TimelineView(.everyMinute) { contexto in
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(Saudacao.agora(contexto.date)).font(Estilo.serif(30))
+                    HStack(spacing: 6) {
+                        Text("\(Fmt.hora(contexto.date)) · \(Saudacao.dia(contexto.date))")
+                        Text("·")
+                        Text(situacaoPlano).foregroundColor(venceLogo ? Estilo.coral : nil)
+                    }
+                    .font(Estilo.texto(13))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                }
             }
-            Spacer()
-            Button(venceLogo ? "Renovar o Pro" : c.pro ? "Meu plano" : "Conhecer o Pro") { c.planosAbertos = true }
-                .buttonStyle(.borderedProminent)
+            Spacer(minLength: 12)
+            VStack(alignment: .trailing, spacing: 10) {
+                HStack(spacing: 8) {
+                    Button { m.escolhendo = true } label: { Label("Escolher cartões", systemImage: "square.grid.2x2") }
+                        .buttonStyle(BotaoVidro())
+                        .popover(isPresented: $m.escolhendo, arrowEdge: .bottom) { EscolherCartoes(m: Mural.shared, c: c) }
+                    Button(venceLogo ? "Renovar o Pro" : c.pro ? "Meu plano" : "Conhecer o Pro") { c.planosAbertos = true }
+                        .buttonStyle(BotaoAmbar())
+                }
+                Destaques(m: Mural.shared, contas: Contas.shared)
+            }
         }
-        .padding(.horizontal, 18)
-        .padding(.vertical, 12)
+        .padding(.horizontal, 24)
+        .padding(.top, 20)
+        .padding(.bottom, 16)
     }
 
     private var diasRestantes: Int? { c.licenca.map { Int(ceil($0.ate.timeIntervalSinceNow / 86_400)) } }
@@ -109,60 +151,6 @@ struct TelaCheia: View {
         guard let l = c.licenca else { return "Plano grátis" }
         guard l.valida else { return "Seu Pro venceu em \(Fmt.data(l.ate))" }
         return "Pro ativo até \(Fmt.data(l.ate))" + (venceLogo ? " · vence em \(diasRestantes ?? 0) dia(s)" : "")
-    }
-}
-
-/// Cartão de um recurso do Pro. Sem Pro, o conteúdo fica embaçado com um cadeado por cima.
-/// Um clique no título minimiza: sobra só a faixa do título e os outros cartões da coluna ganham o espaço.
-struct Cartao<Conteudo: View>: View {
-    @ObservedObject var c: Coruja
-    @ObservedObject var m = Mural.shared
-    let id: String
-    let titulo: String
-    let icone: String
-    var cresce = true // false: fica do tamanho do conteúdo (o do tempo) e deixa o espaço pros outros
-    @ViewBuilder let conteudo: () -> Conteudo
-
-    private var aberto: Bool { !m.minimizados.contains(id) }
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 8) {
-                Image(systemName: icone).foregroundStyle(Color.accentColor)
-                Text(titulo).font(.system(size: 14, weight: .semibold))
-                Spacer()
-                Text("PRO").font(.system(size: 9.5, weight: .heavy)).tracking(0.6)
-                    .padding(.horizontal, 6).padding(.vertical, 2)
-                    .background(Capsule().fill(Color.accentColor.opacity(0.18)))
-                Image(systemName: aberto ? "minus.circle" : "plus.circle").font(.system(size: 14)).foregroundStyle(.secondary)
-            }
-            .contentShape(Rectangle())
-            .onTapGesture { m.alternar(id) }
-            .help(aberto ? "Minimizar" : "Abrir")
-            if aberto { corpo }
-        }
-        .padding(14)
-        .frame(maxWidth: .infinity, maxHeight: aberto && cresce ? .infinity : nil, alignment: .topLeading)
-        .background(RoundedRectangle(cornerRadius: 12).fill(Color.primary.opacity(0.04)))
-    }
-
-    private var corpo: some View {
-        ZStack {
-            conteudo()
-                .disabled(!c.pro)
-                .blur(radius: c.pro ? 0 : 7)
-                .opacity(c.pro ? 1 : 0.35)
-            if !c.pro {
-                VStack(spacing: 8) {
-                    Image(systemName: "lock.fill").font(.system(size: 20)).foregroundStyle(.secondary)
-                    Text("Faz parte do Pro").font(.system(size: 12, weight: .semibold))
-                    Button("Conhecer o Pro") { c.planosAbertos = true }.controlSize(.small)
-                }
-                .padding(14)
-                .background(RoundedRectangle(cornerRadius: 10).fill(Color(nsColor: .windowBackgroundColor).opacity(0.9)))
-            }
-        }
-        .frame(maxWidth: .infinity, maxHeight: cresce ? .infinity : nil)
     }
 }
 
@@ -375,7 +363,8 @@ struct AjustesWindows: View {
 
 // MARK: - Mural: cartões que minimizam, notícias e tempo
 
-/// Estado dos cartões da janela grande. As escolhas (minimizados, tema, lugar e cidade) ficam guardadas.
+/// Estado da janela grande: os cartões escolhidos, o letreiro da barra e os dados de cada cartão.
+/// As escolhas ficam guardadas; os dados vêm de fontes públicas, sem chave nem cadastro.
 @MainActor
 final class Mural: ObservableObject {
     static let shared = Mural()
@@ -383,8 +372,24 @@ final class Mural: ObservableObject {
     private let geocoder = CLGeocoder()
     private var noticiasEm = Date.distantPast
     private var tempoEm = Date.distantPast
+    private var dinheiroEm = Date.distantPast
+    private var indicadoresEm = Date.distantPast
+    private var feriadosEm = Date.distantPast
 
-    @Published private(set) var minimizados: Set<String>
+    @Published private(set) var visiveis: Set<String> { didSet { ud.set(visiveis.sorted(), forKey: "cartoesVisiveis") } }
+    @Published var escolhendo = false
+    @Published var letreiro: Bool { didSet { ud.set(letreiro, forKey: "letreiro") } }
+    @Published private(set) var letreiroItens: Set<String> { didSet { ud.set(letreiroItens.sorted(), forKey: "letreiroItens") } }
+    @Published private(set) var cotacoes: [Cotacao] = []
+    @Published private(set) var avisoDinheiro: String?
+    @Published private(set) var indicadores: [String: String] = [:]
+    @Published private(set) var feriados: [Feriado] = []
+    @Published private(set) var avisoFeriados: String?
+    @Published private(set) var lembretes: [Lembrete] { didSet { ud.set(try? JSONEncoder().encode(lembretes), forKey: "lembretes") } }
+    @Published var novoLembrete = ""
+    @Published var sobre: CartaoID? // cartão debaixo do mouse, que ganha brilho
+    @Published private(set) var revelado = true
+    @Published private(set) var historicoDolar: [Double] = []
     @Published var tema: String { didSet { ud.set(tema, forKey: "noticiasTema"); buscarNoticias() } }
     @Published var lugar: String
     @Published private(set) var noticias: [Noticia] = []
@@ -396,24 +401,183 @@ final class Mural: ObservableObject {
     var temCidade: Bool { ud.string(forKey: "tempoCidade") != nil }
 
     private init() {
-        minimizados = Set(ud.stringArray(forKey: "minimizados") ?? [])
+        visiveis = Set(ud.stringArray(forKey: "cartoesVisiveis") ?? CartaoID.padrao)
+        letreiro = ud.object(forKey: "letreiro") as? Bool ?? true
+        letreiroItens = Set(ud.stringArray(forKey: "letreiroItens") ?? Letreiro.allCases.map(\.rawValue))
+        lembretes = ud.data(forKey: "lembretes").flatMap { try? JSONDecoder().decode([Lembrete].self, from: $0) } ?? []
         tema = ud.string(forKey: "noticiasTema") ?? Noticias.temas[0].nome
         lugar = ud.string(forKey: "noticiasLugar") ?? ""
     }
 
-    func alternar(_ id: String) {
-        withAnimation(.easeInOut(duration: 0.2)) {
-            if minimizados.remove(id) == nil { minimizados.insert(id) }
-        }
-        ud.set(minimizados.sorted(), forKey: "minimizados")
+    /// Ao abrir a janela, os cartões entram um depois do outro.
+    func revelar() {
+        revelado = false
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { principal { Mural.shared.revelado = true } }
     }
 
-    /// Ao abrir a janela: busca de novo o que tiver mais de 30 minutos. Sem Pro não busca (o cartão fica trancado).
+    func alternarCartao(_ id: CartaoID) {
+        withAnimation(.easeInOut(duration: 0.2)) {
+            if visiveis.remove(id.rawValue) == nil { visiveis.insert(id.rawValue) }
+        }
+    }
+
+    func alternarLetreiro(_ item: Letreiro) {
+        if letreiroItens.remove(item.rawValue) == nil { letreiroItens.insert(item.rawValue) }
+    }
+
+    /// Divide os cartões ligados em duas colunas de altura parecida: cada um vai pra coluna mais baixa.
+    var colunas: ([CartaoID], [CartaoID]) {
+        var a: [CartaoID] = [], b: [CartaoID] = [], alturaA = 0.0, alturaB = 0.0
+        for id in CartaoID.allCases where visiveis.contains(id.rawValue) {
+            if alturaA <= alturaB { a.append(id); alturaA += id.alturaEstimada } else { b.append(id); alturaB += id.alturaEstimada }
+        }
+        return (a, b)
+    }
+
+    /// Busca de novo o que estiver velho: ao abrir a janela e, com o letreiro ligado, a cada 10 minutos. Sem Pro não busca.
     func atualizar() {
         guard Coruja.shared.pro else { return }
-        if Date().timeIntervalSince(noticiasEm) > 1800 { buscarNoticias() }
-        if Date().timeIntervalSince(tempoEm) > 1800 { buscarTempo() }
+        let agora = Date()
+        if agora.timeIntervalSince(noticiasEm) > 1800 { buscarNoticias() }
+        if agora.timeIntervalSince(tempoEm) > 1800 { buscarTempo() }
+        if agora.timeIntervalSince(dinheiroEm) > 600 { buscarDinheiro() }
+        if agora.timeIntervalSince(indicadoresEm) > 21_600 { buscarIndicadores() }
+        if agora.timeIntervalSince(feriadosEm) > 21_600 { buscarFeriados() }
         Contas.shared.atualizar()
+    }
+
+    // MARK: Dinheiro, feriados e lembretes
+
+    /// Dólar, euro e bitcoin em reais, com a variação do dia (AwesomeAPI, pública e sem chave).
+    func buscarDinheiro() {
+        dinheiroEm = Date()
+        let url = URL(string: "https://economia.awesomeapi.com.br/json/last/USD-BRL,EUR-BRL,BTC-BRL")!
+        URLSession.shared.dataTask(with: url) { dados, resposta, _ in
+            let ok = (resposta as? HTTPURLResponse)?.statusCode == 200
+            let j = ok ? (dados.flatMap { try? JSONSerialization.jsonObject(with: $0) }) as? [String: [String: Any]] : nil
+            let lista = [("USDBRL", "Dólar"), ("EURBRL", "Euro"), ("BTCBRL", "Bitcoin")].compactMap { chave, nome -> Cotacao? in
+                guard let d = j?[chave], let valor = Double(d["bid"] as? String ?? ""), let dia = Double(d["pctChange"] as? String ?? "") else { return nil }
+                return Cotacao(codigo: String(chave.prefix(3)), nome: nome, valor: valor, variacao: dia)
+            }
+            DispatchQueue.main.async {
+                principal {
+                    let m = Mural.shared
+                    guard !lista.isEmpty else {
+                        m.avisoDinheiro = "Sem conexão agora. Tento de novo quando você abrir a janela."
+                        m.dinheiroEm = .distantPast
+                        return
+                    }
+                    m.cotacoes = lista
+                    m.avisoDinheiro = nil
+                }
+            }
+        }.resume()
+        // O dólar dos últimos 15 dias, pro gráfico miúdo do cartão (a API manda do mais novo pro mais velho).
+        URLSession.shared.dataTask(with: URL(string: "https://economia.awesomeapi.com.br/json/daily/USD-BRL/15")!) { dados, resposta, _ in
+            let ok = (resposta as? HTTPURLResponse)?.statusCode == 200
+            let lista = ok ? (dados.flatMap { try? JSONSerialization.jsonObject(with: $0) }) as? [[String: Any]] ?? [] : []
+            let valores = Array(lista.compactMap { ($0["bid"] as? String).flatMap(Double.init) }.reversed())
+            DispatchQueue.main.async { principal { if valores.count > 2 { Mural.shared.historicoDolar = valores } } }
+        }.resume()
+    }
+
+    static let nomesIndicadores = ["Selic", "CDI", "IPCA 12m"]
+
+    /// Selic, CDI e IPCA de 12 meses, direto do Banco Central (séries 432, 4389 e 13522 do SGS).
+    func buscarIndicadores() {
+        indicadoresEm = Date()
+        for (nome, serie) in zip(Mural.nomesIndicadores, [432, 4389, 13522]) {
+            let url = URL(string: "https://api.bcb.gov.br/dados/serie/bcdata.sgs.\(serie)/dados/ultimos/1?formato=json")!
+            URLSession.shared.dataTask(with: url) { dados, resposta, _ in
+                let ok = (resposta as? HTTPURLResponse)?.statusCode == 200
+                let lista = ok ? (dados.flatMap { try? JSONSerialization.jsonObject(with: $0) }) as? [[String: Any]] : nil
+                let valor = (lista?.last?["valor"] as? String).flatMap(Double.init)
+                DispatchQueue.main.async {
+                    principal {
+                        if let valor { Mural.shared.indicadores[nome] = Mural.porcento(valor) } else { Mural.shared.indicadoresEm = .distantPast }
+                    }
+                }
+            }.resume()
+        }
+    }
+
+    /// Feriados nacionais deste ano e do próximo (BrasilAPI). Ficam guardados: o calendário do ano não muda.
+    func buscarFeriados() {
+        feriadosEm = Date()
+        let ano = Calendar.current.component(.year, from: Date())
+        for a in [ano, ano + 1] where ud.array(forKey: "feriados\(a)") == nil {
+            URLSession.shared.dataTask(with: URL(string: "https://brasilapi.com.br/api/feriados/v1/\(a)")!) { dados, resposta, _ in
+                let ok = (resposta as? HTTPURLResponse)?.statusCode == 200
+                let lista = ok ? (dados.flatMap { try? JSONSerialization.jsonObject(with: $0) }) as? [[String: Any]] ?? [] : []
+                let guardar = lista.compactMap { f -> [String: String]? in
+                    guard let dia = f["date"] as? String, let nome = f["name"] as? String else { return nil }
+                    return ["date": dia, "name": nome]
+                }
+                DispatchQueue.main.async {
+                    principal {
+                        let m = Mural.shared
+                        if guardar.isEmpty {
+                            m.avisoFeriados = "Sem conexão agora. Tento de novo quando você abrir a janela."
+                            m.feriadosEm = .distantPast
+                        } else {
+                            m.ud.set(guardar, forKey: "feriados\(a)")
+                        }
+                        m.montarFeriados()
+                    }
+                }
+            }.resume()
+        }
+        montarFeriados()
+    }
+
+    /// Os próximos feriados, de hoje em diante, com o que já está guardado.
+    private func montarFeriados() {
+        let hoje = Calendar.current.startOfDay(for: Date())
+        let ano = Calendar.current.component(.year, from: hoje)
+        feriados = [ano, ano + 1].flatMap { ud.array(forKey: "feriados\($0)") as? [[String: String]] ?? [] }
+            .compactMap { f in Contas.dia(f["date"] ?? "").map { Feriado(data: $0, nome: f["name"] ?? "") } }
+            .filter { $0.data >= hoje }
+            .sorted { $0.data < $1.data }
+        if !feriados.isEmpty { avisoFeriados = nil }
+    }
+
+    func adicionarLembrete() {
+        let texto = novoLembrete.trimmingCharacters(in: .whitespaces)
+        guard !texto.isEmpty else { return }
+        lembretes.append(Lembrete(texto: texto))
+        novoLembrete = ""
+    }
+
+    func alternarLembrete(_ id: UUID) {
+        if let i = lembretes.firstIndex(where: { $0.id == id }) { lembretes[i].feito.toggle() }
+    }
+
+    func limparFeitos() { lembretes.removeAll { $0.feito } }
+
+    /// O que o letreiro da barra mostra agora, na ordem dos itens ligados. Só entra o que já tem dado.
+    func textosLetreiro() -> [String] {
+        guard letreiro, Coruja.shared.pro else { return [] }
+        return Letreiro.allCases.filter { letreiroItens.contains($0.rawValue) }.compactMap { item -> String? in
+            switch item {
+            case .hora: return Fmt.hora(Date())
+            case .tempo: return tempo.map { "\(Previsao.graus($0.temp)) \($0.cidade.components(separatedBy: ",")[0])" }
+            case .dolar: return cotacoes.first { $0.codigo == "USD" }.map { "Dólar \(Mural.reais($0.valor)) \(Mural.variacao($0.variacao))" }
+            case .agenda:
+                return Contas.shared.eventos.first { !$0.diaTodo && $0.inicio > Date() }.map { "\(Fmt.hora($0.inicio)) \(Mural.curto($0.titulo, 18))" }
+            case .feriado: return feriados.first.map { "\(Mural.curto($0.nome, 16)) \(Mural.faltam($0.data))" }
+            }
+        }
+    }
+
+    private static let br = Locale(identifier: "pt_BR")
+    static func reais(_ v: Double, casas: Int = 2) -> String { v.formatted(.currency(code: "BRL").locale(br).precision(.fractionLength(casas))) }
+    static func porcento(_ v: Double) -> String { v.formatted(.number.locale(br).precision(.fractionLength(2))) + "%" }
+    static func variacao(_ v: Double) -> String { (v >= 0 ? "▲ " : "▼ ") + porcento(abs(v)) }
+    static func curto(_ t: String, _ n: Int) -> String { t.count > n ? String(t.prefix(n - 1)) + "…" : t }
+    static func diaDoFeriado(_ d: Date) -> String { d.formatted(.dateTime.weekday(.wide).day().month(.wide).locale(br)) }
+    static func faltam(_ d: Date) -> String {
+        let dias = Calendar.current.dateComponents([.day], from: Calendar.current.startOfDay(for: Date()), to: d).day ?? 0
+        return dias <= 0 ? "hoje" : dias == 1 ? "amanhã" : "em \(dias) dias"
     }
 
     func mudouLugar() {
@@ -697,133 +861,160 @@ enum Previsao {
     }
 }
 
-struct CartaoNoticias: View {
-    @ObservedObject var m: Mural
+// MARK: - Catálogo de cartões, letreiro e os cartões de dinheiro, feriados e lembretes
 
-    var body: some View {
-        VStack(alignment: .leading, spacing: 9) {
-            HStack(spacing: 6) {
-                Picker("", selection: $m.tema) {
-                    ForEach(Noticias.temas, id: \.nome) { Text($0.nome).tag($0.nome) }
-                }
-                .labelsHidden()
-                .frame(width: 128)
-                TextField("Cidade (opcional)", text: $m.lugar)
-                    .textFieldStyle(.roundedBorder)
-                    .onSubmit { m.mudouLugar() }
-                    .help("Digite a cidade e aperte Enter. Em branco, notícias do Brasil todo.")
-                Button { m.buscarNoticias() } label: { Image(systemName: "arrow.clockwise") }
-                    .buttonStyle(.borderless)
-                    .help("Atualizar")
-            }
-            .controlSize(.small)
-            if let aviso = m.avisoNoticias {
-                Text(aviso).font(.system(size: 11)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-            }
-            ScrollView {
-                VStack(alignment: .leading, spacing: 10) {
-                    ForEach(m.noticias) { n in
-                        Button { NSWorkspace.shared.open(n.link) } label: {
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(n.titulo).font(.system(size: 12, weight: .medium)).lineLimit(2).multilineTextAlignment(.leading)
-                                Text([n.fonte, Noticias.haQuanto(n.data)].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · "))
-                                    .font(.system(size: 10.5)).foregroundStyle(.secondary)
-                            }
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                        .help("Abrir no navegador")
-                    }
-                }
-            }
-            Text("Manchetes do Google Notícias. Clique pra abrir.").font(.system(size: 9.5)).foregroundStyle(.tertiary)
+/// Os cartões que dá pra pôr na janela, por assunto. A ordem aqui é a ordem na tela.
+enum CartaoID: String, CaseIterable {
+    case agenda, emails, lembretes, feriados, dinheiro, tempo, noticias, historico, windows
+
+    static let grupos = ["Pessoal", "Dinheiro", "Notícias e tempo", "Mac"]
+    static let padrao = ["tempo", "dinheiro", "noticias", "agenda", "emails", "feriados", "historico", "windows"]
+
+    var titulo: String {
+        switch self {
+        case .agenda: "Agenda do dia"
+        case .emails: "E-mails principais"
+        case .lembretes: "Lembretes"
+        case .feriados: "Feriados"
+        case .dinheiro: "Dinheiro"
+        case .tempo: "Tempo"
+        case .noticias: "Notícias"
+        case .historico: "Histórico da bateria"
+        case .windows: "Vim do Windows"
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+    }
+
+    var icone: String {
+        switch self {
+        case .agenda: "calendar"
+        case .emails: "envelope.fill"
+        case .lembretes: "checklist"
+        case .feriados: "flag.fill"
+        case .dinheiro: "brazilianrealsign.circle.fill"
+        case .tempo: "cloud.sun.fill"
+        case .noticias: "newspaper.fill"
+        case .historico: "chart.line.uptrend.xyaxis"
+        case .windows: "laptopcomputer"
+        }
+    }
+
+    var grupo: String {
+        switch self {
+        case .agenda, .emails, .lembretes, .feriados: "Pessoal"
+        case .dinheiro: "Dinheiro"
+        case .tempo, .noticias: "Notícias e tempo"
+        case .historico, .windows: "Mac"
+        }
+    }
+
+    /// Altura de costume de cada cartão (cada um tem o tamanho do conteúdo), pra dividir as duas colunas por igual.
+    var alturaEstimada: Double {
+        switch self {
+        case .agenda: 220
+        case .emails: 360
+        case .lembretes: 210
+        case .feriados: 290
+        case .dinheiro: 390
+        case .tempo: 390
+        case .noticias: 400
+        case .historico: 320
+        case .windows: 390
+        }
     }
 }
 
-struct CartaoTempo: View {
-    @ObservedObject var m: Mural
+/// O que pode passar no letreiro ao lado da coruja, na barra de cima.
+enum Letreiro: String, CaseIterable, Identifiable {
+    case hora, tempo, dolar, agenda, feriado
 
-    var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            if let t = m.tempo, !m.trocandoCidade {
-                let agora = Previsao.icone(t.simbolo)
-                HStack(spacing: 12) {
-                    Image(systemName: agora.simbolo).symbolRenderingMode(.multicolor).font(.system(size: 30))
-                        .shadow(color: .black.opacity(0.18), radius: 1, y: 0.5) // nuvem branca no fundo claro
-                    VStack(alignment: .leading, spacing: 0) {
-                        Text(Previsao.graus(t.temp)).font(.system(size: 28, weight: .semibold))
-                        Text(agora.nome).font(.system(size: 12))
-                    }
-                    Spacer()
-                    VStack(alignment: .trailing, spacing: 3) {
-                        Text(t.cidade).font(.system(size: 12, weight: .semibold)).foregroundStyle(.primary)
-                        Text("Mín \(Previsao.graus(t.min24)) · máx \(Previsao.graus(t.max24))")
-                        if let u = t.umidade { Text("Umidade \(Int(u.rounded()))%") }
-                        if let v = t.ventoKmh { Text("Vento \(Int(v.rounded())) km/h") }
-                    }
-                    .font(.system(size: 11))
-                    .foregroundStyle(.secondary)
-                }
-                if let mm = t.chuvaMm, mm > 0 {
-                    Label("Chuva na próxima hora: \(String(format: "%.1f", mm).replacingOccurrences(of: ".", with: ",")) mm",
-                          systemImage: "drop.fill")
-                        .font(.system(size: 11))
-                        .foregroundStyle(.blue)
-                }
-                HStack(spacing: 0) {
-                    ForEach(t.dias) { d in
-                        VStack(spacing: 3) {
-                            Text(Previsao.diaDaSemana(d.id)).font(.system(size: 10.5, weight: .medium)).foregroundStyle(.secondary)
-                            Image(systemName: Previsao.icone(d.simbolo, deDia: true).simbolo)
-                                .symbolRenderingMode(.multicolor).font(.system(size: 15)).frame(height: 18)
-                                .shadow(color: .black.opacity(0.18), radius: 1, y: 0.5)
-                            HStack(spacing: 3) {
-                                Text(Previsao.graus(d.max)).fontWeight(.semibold)
-                                Text(Previsao.graus(d.min)).foregroundStyle(.secondary)
-                            }
-                            .font(.system(size: 10.5))
-                        }
-                        .frame(maxWidth: .infinity)
-                    }
-                }
-                .padding(.vertical, 6)
-                .background(RoundedRectangle(cornerRadius: 8).fill(Color.primary.opacity(0.04)))
-                HStack {
-                    Text("Previsão: MET Norway").font(.system(size: 9.5)).foregroundStyle(.tertiary)
-                    Spacer()
-                    trocar
-                }
-            } else if m.temCidade, !m.trocandoCidade {
-                Text(m.avisoTempo ?? "Carregando a previsão…").font(.system(size: 11.5)).foregroundStyle(.secondary)
-                trocar
-            } else {
-                Text("De qual cidade você quer ver o tempo?").font(.system(size: 12))
-                HStack(spacing: 6) {
-                    TextField("Ex.: Campinas, SP", text: $m.cidadeDigitada)
-                        .textFieldStyle(.roundedBorder)
-                        .onSubmit { m.escolherCidade() }
-                    Button("OK") { m.escolherCidade() }
-                    if m.temCidade { Button("Cancelar") { m.trocandoCidade = false } }
-                }
-                .controlSize(.small)
-                if let aviso = m.avisoTempo {
-                    Text(aviso).font(.system(size: 11)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-                }
-            }
+    var id: String { rawValue }
+
+    var titulo: String {
+        switch self {
+        case .hora: "Hora"
+        case .tempo: "Tempo da sua cidade"
+        case .dolar: "Dólar"
+        case .agenda: "Próximo compromisso"
+        case .feriado: "Próximo feriado"
         }
-        .frame(maxWidth: .infinity, alignment: .topLeading)
     }
 
-    private var trocar: some View {
-        Button("Trocar cidade") {
-            m.cidadeDigitada = ""
-            m.trocandoCidade = true
+    var icone: String {
+        switch self {
+        case .hora: "clock"
+        case .tempo: "cloud.sun"
+        case .dolar: "dollarsign.circle"
+        case .agenda: "calendar"
+        case .feriado: "flag"
         }
-        .buttonStyle(.borderless)
-        .font(.system(size: 11))
+    }
+}
+
+struct Cotacao {
+    let codigo: String
+    let nome: String
+    let valor: Double
+    let variacao: Double
+}
+
+struct Feriado: Identifiable {
+    let data: Date
+    let nome: String
+    var id: String { "\(data.timeIntervalSince1970)\(nome)" }
+}
+
+struct Lembrete: Codable, Identifiable {
+    var id = UUID()
+    var texto: String
+    var feito = false
+}
+
+/// O menu do botão Escolher cartões: o que aparece na janela e o que passa no letreiro da barra.
+struct EscolherCartoes: View {
+    @ObservedObject var m: Mural
+    @ObservedObject var c: Coruja
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("O que aparece na janela").font(.system(size: 13, weight: .bold))
+            ForEach(CartaoID.grupos, id: \.self) { grupo in
+                VStack(alignment: .leading, spacing: 5) {
+                    Text(grupo.uppercased()).font(.system(size: 10, weight: .semibold)).foregroundStyle(.secondary)
+                    ForEach(CartaoID.allCases.filter { $0.grupo == grupo }, id: \.self) { id in
+                        marcar(id.titulo, id.icone, m.visiveis.contains(id.rawValue)) { m.alternarCartao(id) }
+                    }
+                }
+            }
+            Divider()
+            Text("Letreiro na barra de cima").font(.system(size: 13, weight: .bold))
+            marcar("Mostrar ao lado da coruja", "text.alignleft", m.letreiro) { m.letreiro.toggle() }
+            VStack(alignment: .leading, spacing: 5) {
+                ForEach(Letreiro.allCases) { item in
+                    marcar(item.titulo, item.icone, m.letreiroItens.contains(item.rawValue)) { m.alternarLetreiro(item) }
+                }
+            }
+            .padding(.leading, 18)
+            .disabled(!m.letreiro)
+            .opacity(m.letreiro ? 1 : 0.45)
+            Text(c.naBarra ? "Troca a cada 5 segundos. Pra ficar perto do Wi-Fi, segure ⌘ e arraste a coruja na barra."
+                           : "A coruja está fora da barra. Pra ver o letreiro, ligue \"Mostrar a coruja na barra de cima\" nos ajustes.")
+                .font(.system(size: 10.5)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(16)
+        .frame(width: 300)
+    }
+
+    private func marcar(_ titulo: String, _ icone: String, _ ligado: Bool, _ acao: @escaping () -> Void) -> some View {
+        Button(action: acao) {
+            HStack(spacing: 8) {
+                Image(systemName: ligado ? "checkmark.square.fill" : "square").foregroundStyle(ligado ? Color.accentColor : Color.secondary)
+                Image(systemName: icone).frame(width: 16).foregroundStyle(.secondary)
+                Text(titulo).font(.system(size: 12.5))
+                Spacer()
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
     }
 }
 
@@ -962,8 +1153,8 @@ final class Contas: NSObject, ObservableObject, ASWebAuthenticationPresentationC
 
     nonisolated func presentationAnchor(for session: ASWebAuthenticationSession) -> ASPresentationAnchor {
         var janela: NSWindow?
-        principal { janela = NSApp.keyWindow ?? NSApp.windows.first { $0.isVisible } }
-        return janela ?? ASPresentationAnchor()
+        principal { janela = NSApp.keyWindow ?? NSApp.windows.first { $0.isVisible } ?? NSWindow() }
+        return janela!
     }
 
     func desconectar(_ p: Provedor) { esquecer(p, aviso: nil) }
@@ -1268,6 +1459,7 @@ struct ConectarContas: View {
                 Button { contas.conectar(p) } label: {
                     Label(contas.conectando == p ? "Abrindo o login…" : "Conectar \(p.nome)", systemImage: "person.crop.circle.badge.plus")
                 }
+                .buttonStyle(BotaoVidro())
                 .disabled(contas.conectando != nil)
             }
         }
@@ -1298,122 +1490,6 @@ struct RodapeContas: View {
                 .help("Atualizar")
         }
         .font(.system(size: 11))
-    }
-}
-
-/// Texto curto do cartão antes de ligar a primeira conta.
-struct SemConta: View {
-    @ObservedObject var contas: Contas
-    let texto: String
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 9) {
-            Text(texto).font(.system(size: 12)).fixedSize(horizontal: false, vertical: true)
-            ConectarContas(contas: contas)
-            if let aviso = contas.aviso {
-                Text(aviso).font(.system(size: 11)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-            }
-            Text("O login é na página da Microsoft ou do Google. A Coruja só lê, e nada passa pelo servidor da SBRLogic.")
-                .font(.system(size: 10.5)).foregroundStyle(.tertiary).fixedSize(horizontal: false, vertical: true)
-        }
-        .frame(maxWidth: .infinity, alignment: .topLeading)
-    }
-}
-
-struct CartaoEmails: View {
-    @ObservedObject var contas: Contas
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 9) {
-            if contas.contas.isEmpty {
-                SemConta(contas: contas, texto: "Conecte seu Outlook ou seu Gmail e veja aqui os e-mails não lidos que importam: a caixa Destaques do Outlook e a Principal do Gmail.")
-            } else {
-                if let aviso = contas.aviso {
-                    Text(aviso).font(.system(size: 11)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-                } else if contas.emails.isEmpty {
-                    Text(contas.carregandoEmails ? "Carregando os e-mails…" : "Nenhum e-mail não lido nos principais.")
-                        .font(.system(size: 11.5)).foregroundStyle(.secondary)
-                }
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 10) {
-                        ForEach(contas.emails.prefix(12)) { e in
-                            Button { if let l = e.link { NSWorkspace.shared.open(l) } } label: {
-                                HStack(alignment: .top, spacing: 8) {
-                                    Circle().fill(e.provedor.cor).frame(width: 7, height: 7).padding(.top, 5)
-                                    VStack(alignment: .leading, spacing: 2) {
-                                        Text(e.de).font(.system(size: 12, weight: .semibold)).lineLimit(1)
-                                        Text(e.assunto).font(.system(size: 11.5)).lineLimit(2).multilineTextAlignment(.leading)
-                                        Text([e.provedor.nome, Noticias.haQuanto(e.data)].compactMap { $0 }.joined(separator: " · "))
-                                            .font(.system(size: 10.5)).foregroundStyle(.secondary)
-                                    }
-                                }
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                .contentShape(Rectangle())
-                            }
-                            .buttonStyle(.plain)
-                            .help("Abrir no \(e.provedor.nome)")
-                        }
-                    }
-                }
-                RodapeContas(contas: contas)
-            }
-        }
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-    }
-}
-
-struct CartaoAgenda: View {
-    @ObservedObject var contas: Contas
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 9) {
-            if contas.contas.isEmpty {
-                SemConta(contas: contas, texto: "Conecte seu Outlook ou seu Gmail e veja aqui os compromissos de hoje, com o próximo em destaque e o link da reunião a um clique.")
-            } else {
-                let agora = Date()
-                let proximo = contas.eventos.first { !$0.diaTodo && $0.fim > agora }
-                if let aviso = contas.aviso {
-                    Text(aviso).font(.system(size: 11)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-                } else if contas.eventos.isEmpty {
-                    Text(contas.carregandoAgenda ? "Carregando a agenda…" : "Nada na agenda hoje.")
-                        .font(.system(size: 11.5)).foregroundStyle(.secondary)
-                }
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 9) {
-                        ForEach(contas.eventos) { e in
-                            Button { if let l = e.link { NSWorkspace.shared.open(l) } } label: {
-                                HStack(alignment: .top, spacing: 8) {
-                                    RoundedRectangle(cornerRadius: 2).fill(e.provedor.cor).frame(width: 3)
-                                    VStack(alignment: .leading, spacing: 2) {
-                                        HStack(spacing: 6) {
-                                            Text(e.diaTodo ? "Dia todo" : "\(Fmt.hora(e.inicio)) às \(Fmt.hora(e.fim))")
-                                                .font(.system(size: 11, weight: .semibold)).foregroundStyle(.secondary)
-                                            if e.id == proximo?.id {
-                                                Text(e.inicio <= agora ? "AGORA" : "PRÓXIMO").font(.system(size: 9, weight: .heavy))
-                                                    .padding(.horizontal, 5).padding(.vertical, 1)
-                                                    .background(Capsule().fill(Color.accentColor.opacity(0.2)))
-                                            }
-                                        }
-                                        Text(e.titulo).font(.system(size: 12, weight: .medium)).lineLimit(2).multilineTextAlignment(.leading)
-                                        if let lugar = e.lugar {
-                                            Text(lugar).font(.system(size: 10.5)).foregroundStyle(.secondary).lineLimit(1)
-                                        }
-                                    }
-                                }
-                                .fixedSize(horizontal: false, vertical: true)
-                                .opacity(!e.diaTodo && e.fim < agora ? 0.45 : 1) // já passou
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                .contentShape(Rectangle())
-                            }
-                            .buttonStyle(.plain)
-                            .help(e.lugar == "Reunião online" ? "Entrar na reunião" : "Abrir no \(e.provedor.nome)")
-                        }
-                    }
-                }
-                RodapeContas(contas: contas)
-            }
-        }
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
     }
 }
 
@@ -1599,8 +1675,9 @@ struct Planos: View {
                     "Saúde da bateria e Modo Pouca Energia", "Mini Monitor de Atividade",
                 ])
                 plano("Pro", "R$ \(Servidor.preco) por mês, no Pix ou no cartão", destaque: true, itens: [
-                    "Tudo do Grátis", "Histórico da bateria", "Ajustes \"Vim do Windows\"", "Tempo e Notícias",
-                    "E-mails principais do Outlook e do Gmail", "Agenda do dia do Outlook e do Google",
+                    "Tudo do Grátis", "Você escolhe os cartões da janela", "Letreiro na barra de cima",
+                    "E-mails e agenda do Outlook e do Gmail", "Tempo, notícias e dinheiro", "Feriados e lembretes",
+                    "Histórico da bateria", "Ajustes \"Vim do Windows\"",
                 ])
             }
             if let l = c.licenca {

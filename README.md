@@ -110,10 +110,15 @@ O botão ⤢ no canto do painel abre a **Coruja completa**: uma janela, que vai 
 - **Ajustes "Vim do Windows":** rolar igual ao Windows, tocar pra clicar, F1 a F12 como teclas normais, mostrar a extensão dos arquivos e prints numa pasta Capturas.
 - **E-mails principais:** os não lidos da caixa Destaques do Outlook e da aba Principal do Gmail. Um clique abre o e-mail.
 - **Agenda do dia:** os compromissos de hoje do Outlook e do Google Agenda, com o próximo em destaque e o link da reunião a um clique.
+- **Dinheiro:** dólar, euro e bitcoin com a variação do dia (AwesomeAPI) e Selic, CDI e IPCA de 12 meses, direto do Banco Central.
+- **Feriados:** os próximos feriados nacionais e quantos dias faltam (BrasilAPI).
+- **Lembretes:** uma lista simples das coisas do dia, que fica só no seu Mac.
 
 Pra e-mails e agenda, você conecta a conta pelo login da própria Microsoft ou do Google (a coruja nunca vê sua senha). A coruja só lê, fala direto com a Microsoft e o Google do seu Mac, e nada passa pelo servidor da SBRLogic. A chave que mantém a conexão fica no Keychain. O Gmail ainda está em teste no Google: só funciona pras contas liberadas até a verificação do app.
 
-Cada cartão minimiza com um clique no título: fica só a faixa com o nome e os outros cartões da coluna ganham o espaço. Clicou de novo, ele abre. A coruja lembra quais você deixou minimizados.
+Você escolhe o que aparece no botão **Escolher cartões**, no topo da janela: liga e desliga cada cartão, separado por assunto (Pessoal, Dinheiro, Notícias e tempo, Mac). Os cartões se arrumam sozinhos em duas colunas.
+
+**Letreiro na barra de cima:** ao lado da coruja, um texto que troca a cada 5 segundos entre hora, tempo da sua cidade, dólar, próximo compromisso e próximo feriado. Você escolhe o que entra no mesmo menu. No macOS 26 em diante, se a coruja sumir no grupo escondido da barra, clique no « e arraste a coruja segurando ⌘ pra perto do Wi-Fi.
 
 O Pro custa **R$ 14,90 por mês, no Pix ou no cartão**, direto na janela. No Pix, a coruja mostra o QR code, você paga no app do banco e ela destrava sozinha quando o Pix cai. No cartão, ela abre a página de pagamento da Efí no navegador (o número do cartão fica só lá) e destrava sozinha quando o cartão é aprovado. Faltando poucos dias pra vencer, ela avisa pra renovar. A licença também pode ser ativada colando uma chave.
 

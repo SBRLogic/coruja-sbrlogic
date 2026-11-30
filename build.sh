@@ -15,13 +15,13 @@ VERSAO=$(/usr/libexec/PlistBuddy -c "Print CFBundleShortVersionString" Info.plis
 rm -rf build
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 if [[ "${1:-}" == (pacote|publicar) ]]; then
-  swiftc -O -parse-as-library -target arm64-apple-macos12.0 Coruja.swift Janela.swift -o build/Coruja-arm64
+  swiftc -O -parse-as-library -target arm64-apple-macos12.0 Coruja.swift Janela.swift Visual.swift -o build/Coruja-arm64
   # Intel no macOS 12: as Command Line Tools não trazem a biblioteca de compatibilidade x86_64.
   # Ela só corrige a concorrência do Swift (async/await), que o app não usa.
-  swiftc -O -parse-as-library -target x86_64-apple-macos12.0 -runtime-compatibility-version none Coruja.swift Janela.swift -o build/Coruja-x86_64
+  swiftc -O -parse-as-library -target x86_64-apple-macos12.0 -runtime-compatibility-version none Coruja.swift Janela.swift Visual.swift -o build/Coruja-x86_64
   lipo -create build/Coruja-arm64 build/Coruja-x86_64 -output "$BIN"
 else
-  swiftc -O -parse-as-library -target "$(uname -m)-apple-macos12.0" Coruja.swift Janela.swift -o "$BIN"
+  swiftc -O -parse-as-library -target "$(uname -m)-apple-macos12.0" Coruja.swift Janela.swift Visual.swift -o "$BIN"
 fi
 cp Info.plist "$APP/Contents/"
 "$BIN" --desenhos build/arte

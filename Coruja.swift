@@ -60,7 +60,9 @@ final class Delegado: NSObject, NSApplicationDelegate {
     private var item: NSStatusItem?
     private let popover = NSPopover()
     private var observador: AnyCancellable?
+    private var observadorMural: AnyCancellable?
     private var sinal: DispatchSourceSignal?
+    private var letreiroIndice = 0
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         let painel = NSHostingController(rootView: Painel(c: Coruja.shared))
@@ -81,6 +83,14 @@ final class Delegado: NSObject, NSApplicationDelegate {
 
         Coruja.shared.ligarLoginNaPrimeiraVez()
         NSApp.mainMenu = Self.menuPrincipal()
+
+        // Letreiro ao lado da coruja: troca a cada 5 s. Ligado, ele renova os dados a cada 10 min, mesmo de janela fechada.
+        Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { [weak self] _ in principal { self?.girarLetreiro() } }
+        Timer.scheduledTimer(withTimeInterval: 600, repeats: true) { _ in principal { if Mural.shared.letreiro { Mural.shared.atualizar() } } }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3) { principal { if Mural.shared.letreiro { Mural.shared.atualizar() } } }
+        observadorMural = Mural.shared.objectWillChange.sink { [weak self] _ in
+            DispatchQueue.main.async { principal { self?.girarLetreiro(avancar: false) } }
+        }
 
         // Procura versão nova 10 s depois de abrir e depois uma vez por dia.
         DispatchQueue.main.asyncAfter(deadline: .now() + 10) { principal { Coruja.shared.procurarAtualizacao(manual: false) } }
@@ -156,6 +166,37 @@ final class Delegado: NSObject, NSApplicationDelegate {
         item?.button?.image = Desenho.barra(acordada: Coruja.shared.acordada)
         if item?.isVisible != Coruja.shared.naBarra { mostrarNaBarra(Coruja.shared.naBarra) }
         if popover.isShown { ajustarTamanho() }
+    }
+
+    /// Passa o próximo texto do letreiro (ou só redesenha o atual quando um dado muda).
+    /// Largura fixa pra não empurrar os outros ícones; sem nada pra mostrar, volta a ser só a coruja.
+    private func girarLetreiro(avancar: Bool = true) {
+        guard let item, let botao = item.button else { return }
+        let textos = Mural.shared.textosLetreiro()
+        guard !textos.isEmpty else {
+            if item.length != NSStatusItem.variableLength {
+                botao.title = ""
+                botao.imagePosition = .imageOnly
+                item.length = NSStatusItem.variableLength
+            }
+            return
+        }
+        if avancar { letreiroIndice += 1 }
+        let texto = " " + textos[letreiroIndice % textos.count]
+        item.length = 182
+        botao.imagePosition = .imageLeft
+        botao.alignment = .left
+        guard botao.title != texto else { return }
+        if avancar {
+            botao.wantsLayer = true
+            let fade = CATransition()
+            fade.type = .fade
+            fade.duration = 0.35
+            botao.layer?.add(fade, forKey: "letreiro")
+        }
+        botao.attributedTitle = NSAttributedString(string: texto, attributes: [
+            .font: NSFont.monospacedDigitSystemFont(ofSize: NSFont.systemFontSize, weight: .regular),
+        ])
     }
 
     /// Do macOS 13 em diante o NSHostingController já avisa o popover do tamanho; no 12 a gente mede.
@@ -2385,10 +2426,12 @@ enum Previa {
         Coruja.shared.ajustesAbertos = true // a prévia mostra os ajustes abertos
         Mural.shared.atualizar() // notícias e tempo de verdade (com Pro e internet)
         RunLoop.main.run(until: Date().addingTimeInterval(6))
+        print("letreiro: " + Mural.shared.textosLetreiro().joined(separator: " | "))
         for (nome, aparencia) in [("claro", NSAppearance.Name.aqua), ("escuro", NSAppearance.Name.darkAqua)] {
             foto(Painel(c: Coruja.shared), aparencia, "\(pasta)/painel-\(nome).png")
             foto(TelaCheia(c: Coruja.shared).frame(width: 1120, height: 780), aparencia, "\(pasta)/janela-\(nome).png")
             foto(Planos(c: Coruja.shared), aparencia, "\(pasta)/planos-\(nome).png")
+            foto(EscolherCartoes(m: Mural.shared, c: Coruja.shared), aparencia, "\(pasta)/cartoes-\(nome).png")
             // Cartão esperando aprovação, pra conferir o desenho sem servidor
             Coruja.shared.pix = CobrancaPix(txid: "previa", valor: Servidor.preco, link: URL(string: "https://pagamento.efipay.com.br"))
             Coruja.shared.pixStatus = "Esperando a aprovação do cartão…"
