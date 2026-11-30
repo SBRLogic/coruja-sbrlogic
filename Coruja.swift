@@ -66,6 +66,8 @@ final class Delegado: NSObject, NSApplicationDelegate {
     private var animacao: Timer?
     private var quadro = 0
     private var eventoVisto: String? // compromisso cujo aviso a pessoa já viu (clicou na coruja)
+    private var eventoNotificado: String? // compromisso que já ganhou notificação (uma vez só)
+    private var testeAte = Date.distantPast // "Ver como a coruja avisa": anima por uns segundos sem compromisso
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         let painel = NSHostingController(rootView: Painel(c: Coruja.shared))
@@ -97,6 +99,11 @@ final class Delegado: NSObject, NSApplicationDelegate {
         }
         Timer.scheduledTimer(withTimeInterval: 600, repeats: true) { _ in principal { Delegado.renovar() } }
         DispatchQueue.main.asyncAfter(deadline: .now() + 3) { principal { Delegado.renovar() } }
+        // Só a agenda, a cada 2 min: compromisso criado em cima da hora ainda ganha o aviso.
+        Timer.scheduledTimer(withTimeInterval: 120, repeats: true) { _ in principal { Contas.shared.atualizarAgenda() } }
+        NotificationCenter.default.addObserver(forName: .corujaTestarAviso, object: nil, queue: .main) { [weak self] _ in
+            principal { self?.testarAviso() }
+        }
         observadorMural = Mural.shared.objectWillChange.sink { [weak self] _ in
             DispatchQueue.main.async { principal { self?.girarLetreiro(avancar: false) } }
         }
@@ -185,7 +192,13 @@ final class Delegado: NSObject, NSApplicationDelegate {
     /// até a hora dele ou até alguém clicar nela.
     private func conferirAlerta() {
         let evento = Contas.shared.eventoImediato
-        let alertar = evento != nil && evento?.id != eventoVisto
+        if let evento, evento.id != eventoNotificado { // uma notificação por compromisso: aparece mesmo com a coruja escondida na barra
+            eventoNotificado = evento.id
+            let minutos = max(1, Int(ceil(evento.inicio.timeIntervalSinceNow / 60)))
+            Aviso.mandar(evento.inicio <= Date() ? "Começou agora: \(evento.titulo)" : "Em \(minutos) min: \(evento.titulo)",
+                         "Às \(Fmt.hora(evento.inicio))" + (evento.lugar.map { " · \($0)" } ?? ""))
+        }
+        let alertar = (evento != nil && evento?.id != eventoVisto) || Date() < testeAte
         if alertar, animacao == nil {
             quadro = 0
             animacao = Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { [weak self] _ in principal { self?.animarCoruja() } }
@@ -194,6 +207,14 @@ final class Delegado: NSObject, NSApplicationDelegate {
             self.animacao = nil
             atualizar()
         }
+    }
+
+    /// Mostra o aviso de compromisso por 12 segundos, com uma notificação de exemplo, pra ver como é.
+    private func testarAviso() {
+        testeAte = Date().addingTimeInterval(12)
+        Aviso.mandar("Em 10 min: Reunião de exemplo", "É assim que a coruja avisa dos seus compromissos.")
+        conferirAlerta()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 12.2) { [weak self] in principal { self?.conferirAlerta() } }
     }
 
     private func animarCoruja() {
@@ -2451,6 +2472,11 @@ enum Teste {
         print(falhas == 0 ? "Tudo certo." : "\(falhas) falha(s).")
         return falhas
     }
+}
+
+extension Notification.Name {
+    /// O botão "Ver como a coruja avisa" pede pro item da barra mostrar o aviso de compromisso.
+    static let corujaTestarAviso = Notification.Name("coruja.testarAviso")
 }
 
 extension NSImage {

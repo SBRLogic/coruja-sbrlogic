@@ -1004,6 +1004,16 @@ struct EscolherCartoes: View {
             Text(c.naBarra ? "Troca a cada 5 segundos. Pra ficar perto do Wi-Fi, segure ⌘ e arraste a coruja na barra."
                            : "A coruja está fora da barra. Pra ver o letreiro, ligue \"Mostrar a coruja na barra de cima\" nos ajustes.")
                 .font(.system(size: 10.5)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            Divider()
+            Text("Aviso de compromisso").font(.system(size: 13, weight: .bold))
+            Text("Faltando 10 minutos, a coruja fica de cabeça pra baixo na barra, balançando e piscando, e chega uma notificação.")
+                .font(.system(size: 10.5)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            Button { NotificationCenter.default.post(name: .corujaTestarAviso, object: nil) } label: {
+                Label("Ver como a coruja avisa", systemImage: "bell.badge")
+            }
+            .buttonStyle(.borderless)
+            .font(.system(size: 12.5))
+            .disabled(!c.pro)
         }
         .padding(16)
         .frame(width: 300)
@@ -1107,6 +1117,7 @@ final class Contas: NSObject, ObservableObject, ASWebAuthenticationPresentationC
     private var acessos: [Provedor: (token: String, ate: Date)] = [:]
     private var sessao: ASWebAuthenticationSession?
     private var lidoEm = Date.distantPast
+    private var agendaEm = Date.distantPast
 
     @Published private(set) var contas: [Provedor: String] = [:] // o e-mail de cada conta ligada
     @Published private(set) var aviso: String?
@@ -1175,11 +1186,19 @@ final class Contas: NSObject, ObservableObject, ASWebAuthenticationPresentationC
     func atualizar(forcar: Bool = false) {
         guard Coruja.shared.pro, !contas.isEmpty, forcar || Date().timeIntervalSince(lidoEm) > 120 else { return }
         lidoEm = Date()
+        agendaEm = lidoEm
         aviso = nil
         for p in contas.keys {
             if p == .outlook { emailsOutlook() } else { emailsGmail() }
             agenda(p)
         }
+    }
+
+    /// Só a agenda, sem e-mails: o aviso de compromisso da coruja não perde o que foi marcado em cima da hora.
+    func atualizarAgenda() {
+        guard Coruja.shared.pro, !contas.isEmpty, Date().timeIntervalSince(agendaEm) > 90 else { return }
+        agendaEm = Date()
+        for p in contas.keys { agenda(p) }
     }
 
     private func voltou(_ p: Provedor, _ volta: URL?, _ erro: Error?, estado: String, verificador: String) {
