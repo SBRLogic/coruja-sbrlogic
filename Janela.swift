@@ -557,6 +557,10 @@ final class Mural: ObservableObject {
     /// O que o letreiro da barra mostra agora, na ordem dos itens ligados. Só entra o que já tem dado.
     func textosLetreiro() -> [String] {
         guard letreiro, Coruja.shared.pro else { return [] }
+        if let e = Contas.shared.eventoImediato { // compromisso chegando: o letreiro só fala dele
+            let minutos = Int(ceil(e.inicio.timeIntervalSinceNow / 60))
+            return [minutos <= 0 ? "Agora · \(Mural.curto(e.titulo, 20))" : "Em \(minutos) min · \(Mural.curto(e.titulo, 16))"]
+        }
         return Letreiro.allCases.filter { letreiroItens.contains($0.rawValue) }.compactMap { item -> String? in
             switch item {
             case .hora: return Fmt.hora(Date())
@@ -1114,6 +1118,12 @@ final class Contas: NSObject, ObservableObject, ASWebAuthenticationPresentationC
     var eventos: [Evento] { agendas.values.flatMap { $0 }.sorted { $0.inicio < $1.inicio } }
     var carregandoEmails: Bool { contas.keys.contains { caixas[$0] == nil } }
     var carregandoAgenda: Bool { contas.keys.contains { agendas[$0] == nil } }
+
+    /// O compromisso que começa nos próximos 10 minutos (ou começou há menos de 1), pra coruja avisar na barra.
+    var eventoImediato: Evento? {
+        let agora = Date()
+        return eventos.first { !$0.diaTodo && $0.inicio > agora.addingTimeInterval(-60) && $0.inicio <= agora.addingTimeInterval(600) }
+    }
 
     private override init() {
         super.init()

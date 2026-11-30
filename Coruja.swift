@@ -63,6 +63,9 @@ final class Delegado: NSObject, NSApplicationDelegate {
     private var observadorMural: AnyCancellable?
     private var sinal: DispatchSourceSignal?
     private var letreiroIndice = 0
+    private var animacao: Timer?
+    private var quadro = 0
+    private var eventoVisto: String? // compromisso cujo aviso a pessoa já viu (clicou na coruja)
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         let painel = NSHostingController(rootView: Painel(c: Coruja.shared))
@@ -84,10 +87,16 @@ final class Delegado: NSObject, NSApplicationDelegate {
         Coruja.shared.ligarLoginNaPrimeiraVez()
         NSApp.mainMenu = Self.menuPrincipal()
 
-        // Letreiro ao lado da coruja: troca a cada 5 s. Ligado, ele renova os dados a cada 10 min, mesmo de janela fechada.
-        Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { [weak self] _ in principal { self?.girarLetreiro() } }
-        Timer.scheduledTimer(withTimeInterval: 600, repeats: true) { _ in principal { if Mural.shared.letreiro { Mural.shared.atualizar() } } }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 3) { principal { if Mural.shared.letreiro { Mural.shared.atualizar() } } }
+        // A cada 5 s o letreiro troca e a coruja confere se tem compromisso chegando. Os dados se renovam a cada 10 min,
+        // mesmo de janela fechada: com o letreiro ligado, tudo; sem ele, só e-mails e agenda (pro aviso de compromisso).
+        Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { [weak self] _ in
+            principal {
+                self?.girarLetreiro()
+                self?.conferirAlerta()
+            }
+        }
+        Timer.scheduledTimer(withTimeInterval: 600, repeats: true) { _ in principal { Delegado.renovar() } }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3) { principal { Delegado.renovar() } }
         observadorMural = Mural.shared.objectWillChange.sink { [weak self] _ in
             DispatchQueue.main.async { principal { self?.girarLetreiro(avancar: false) } }
         }
@@ -163,9 +172,35 @@ final class Delegado: NSObject, NSApplicationDelegate {
     }
 
     private func atualizar() {
-        item?.button?.image = Desenho.barra(acordada: Coruja.shared.acordada)
+        if animacao == nil { item?.button?.image = Desenho.barra(acordada: Coruja.shared.acordada) }
         if item?.isVisible != Coruja.shared.naBarra { mostrarNaBarra(Coruja.shared.naBarra) }
         if popover.isShown { ajustarTamanho() }
+    }
+
+    private static func renovar() {
+        if Mural.shared.letreiro { Mural.shared.atualizar() } else { Contas.shared.atualizar() }
+    }
+
+    /// Compromisso começando em até 10 minutos: a coruja fica de cabeça pra baixo, balançando e piscando,
+    /// até a hora dele ou até alguém clicar nela.
+    private func conferirAlerta() {
+        let evento = Contas.shared.eventoImediato
+        let alertar = evento != nil && evento?.id != eventoVisto
+        if alertar, animacao == nil {
+            quadro = 0
+            animacao = Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { [weak self] _ in principal { self?.animarCoruja() } }
+        } else if !alertar, let animacao {
+            animacao.invalidate()
+            self.animacao = nil
+            atualizar()
+        }
+    }
+
+    private func animarCoruja() {
+        quadro += 1
+        let piscando = quadro % 14 < 2 // fecha os olhos por 0,2 s a cada 1,4 s
+        let balanco = sin(Double(quadro) * 0.3) * 14 // balança uns 14° pra cada lado, pendurada de cabeça pra baixo
+        item?.button?.image = Desenho.barra(acordada: !piscando).girada(180 + CGFloat(balanco))
     }
 
     /// Passa o próximo texto do letreiro (ou só redesenha o atual quando um dado muda).
@@ -206,6 +241,10 @@ final class Delegado: NSObject, NSApplicationDelegate {
 
     @objc private func alternar() {
         guard let botao = item?.button else { return }
+        if animacao != nil { // viu o aviso: a coruja volta ao normal até o próximo compromisso
+            eventoVisto = Contas.shared.eventoImediato?.id
+            conferirAlerta()
+        }
         if popover.isShown {
             popover.performClose(nil)
             return
@@ -2414,6 +2453,23 @@ enum Teste {
     }
 }
 
+extension NSImage {
+    /// A mesma imagem girada em volta do centro (em graus), do mesmo tamanho. Continua modelo (template) se era.
+    func girada(_ graus: CGFloat) -> NSImage {
+        let nova = NSImage(size: size, flipped: false) { r in
+            let t = NSAffineTransform()
+            t.translateX(by: r.midX, yBy: r.midY)
+            t.rotate(byDegrees: graus)
+            t.translateX(by: -r.midX, yBy: -r.midY)
+            t.concat()
+            self.draw(in: r)
+            return true
+        }
+        nova.isTemplate = isTemplate
+        return nova
+    }
+}
+
 enum Previa {
     /// Renderiza o painel em PNG (claro e escuro) sem precisar abrir o app.
     @MainActor static func salvar(em pasta: String) {
@@ -2427,6 +2483,16 @@ enum Previa {
         Mural.shared.atualizar() // notícias e tempo de verdade (com Pro e internet)
         RunLoop.main.run(until: Date().addingTimeInterval(6))
         print("letreiro: " + Mural.shared.textosLetreiro().joined(separator: " | "))
+        // Quadros da coruja avisando de compromisso: balança de cabeça pra baixo e pisca
+        let quadros = NSImage(size: NSSize(width: 4 * 80, height: 72), flipped: false) { _ in
+            for (i, (aberta, angulo)) in [(true, 166.0), (true, 180.0), (false, 194.0), (true, 180.0)].enumerated() {
+                Desenho.barra(acordada: aberta).girada(CGFloat(angulo)).draw(in: NSRect(x: CGFloat(i) * 80 + 4, y: 4, width: 64, height: 64))
+            }
+            return true
+        }
+        if let tiff = quadros.tiffRepresentation, let rep = NSBitmapImageRep(data: tiff) {
+            try? rep.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: "\(pasta)/coruja-alerta.png"))
+        }
         for (nome, aparencia) in [("claro", NSAppearance.Name.aqua), ("escuro", NSAppearance.Name.darkAqua)] {
             foto(Painel(c: Coruja.shared), aparencia, "\(pasta)/painel-\(nome).png")
             foto(TelaCheia(c: Coruja.shared).frame(width: 1120, height: 780), aparencia, "\(pasta)/janela-\(nome).png")
