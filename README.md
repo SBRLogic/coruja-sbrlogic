@@ -113,12 +113,31 @@ O botão ⤢ no canto do painel abre a **Coruja completa**: uma janela, que vai 
 - **Dinheiro:** dólar, euro e bitcoin com a variação do dia (AwesomeAPI) e Selic, CDI e IPCA de 12 meses, direto do Banco Central.
 - **Feriados:** os próximos feriados nacionais e quantos dias faltam (BrasilAPI).
 - **Lembretes:** uma lista simples das coisas do dia, que fica só no seu Mac.
+- **Saúde:** último batimento, batimento em repouso, passos do dia e sono da noite, do Apple Watch e do iPhone, por um atalho do iPhone (veja [Saúde pelo iPhone](#saúde-pelo-iphone)).
+- **Fones e acessórios:** a bateria dos AirPods (esquerdo, direito e estojo) e de mouse e teclado Bluetooth ligados ao Mac.
 
 Pra e-mails e agenda, você conecta a conta pelo login da própria Microsoft ou do Google (a coruja nunca vê sua senha). A coruja só lê, fala direto com a Microsoft e o Google do seu Mac, e nada passa pelo servidor da SBRLogic. A chave que mantém a conexão fica no Keychain. O Gmail ainda está em teste no Google: só funciona pras contas liberadas até a verificação do app.
 
 Você escolhe o que aparece no botão **Escolher cartões**, no topo da janela: liga e desliga cada cartão, separado por assunto (Pessoal, Dinheiro, Notícias e tempo, Mac). Os cartões se arrumam sozinhos em duas colunas.
 
 **Letreiro na barra de cima:** ao lado da coruja, um texto que troca a cada 5 segundos entre hora, tempo da sua cidade, dólar, próximo compromisso e próximo feriado. Você escolhe o que entra no mesmo menu. No macOS 26 em diante, se a coruja sumir no grupo escondido da barra, clique no « e arraste a coruja segurando ⌘ pra perto do Wi-Fi.
+
+**Aviso de compromisso:** faltando 10 minutos pra um compromisso, a coruja fica de cabeça pra baixo na barra, balançando e piscando, e chega uma notificação. Um clique nela e ela volta ao normal. No menu Escolher cartões, "Ver como a coruja avisa" mostra como é.
+
+### Saúde pelo iPhone
+
+O Mac não recebe os dados do app Saúde (a Apple só libera no iPhone, iPad e Apple Watch). Por isso o cartão Saúde lê um arquivo que um atalho do iPhone grava no iCloud Drive. Monta uma vez, leva uns 5 minutos:
+
+1. No iPhone, abra o app **Atalhos** e crie um atalho novo chamado **Coruja Saúde**.
+2. Adicione **Buscar Amostras de Saúde**: tipo **Frequência Cardíaca**, ordenar por data de início, mais recente primeiro, limite 1. Depois **Obter Detalhes de Amostras de Saúde** › **Valor**.
+3. Faça o mesmo com **Frequência Cardíaca em Repouso**.
+4. Adicione **Buscar Amostras de Saúde** do tipo **Passos** com data de início **hoje** e depois **Calcular Estatísticas** › **Soma**.
+5. Adicione **Buscar Amostras de Saúde** do tipo **Análise do Sono** dos **últimos 1 dia**, só os estágios de sono (sem "Na cama" e "Acordado"), depois **Obter Detalhes** › **Duração** e **Calcular Estatísticas** › **Soma**.
+6. Adicione **Dicionário** com as chaves `batimento`, `repouso`, `passos` e `sono`, cada uma com o resultado do passo certo.
+7. Adicione **Salvar Arquivo**: salve o dicionário em **iCloud Drive › Atalhos** com o nome `Coruja Saude.json`, com "Perguntar Onde Salvar" desligado e "Substituir se Existir" ligado.
+8. Na aba **Automação**, crie automações de **Hora do Dia** (por exemplo 7h, 12h, 18h e 22h) que rodam o atalho **sem perguntar**.
+
+A coruja lê o arquivo sempre que a janela abre. Aceita os números puros ou com texto ("72 bpm") e o sono em minutos, horas ou segundos. Fora de treino, o relógio manda os batimentos pro Saúde a cada poucos minutos, então o cartão mostra o último que o atalho pegou.
 
 O Pro custa **R$ 14,90 por mês, no Pix ou no cartão**, direto na janela. No Pix, a coruja mostra o QR code, você paga no app do banco e ela destrava sozinha quando o Pix cai. No cartão, ela abre a página de pagamento da Efí no navegador (o número do cartão fica só lá) e destrava sozinha quando o cartão é aprovado. Faltando poucos dias pra vencer, ela avisa pra renovar. A licença também pode ser ativada colando uma chave.
 

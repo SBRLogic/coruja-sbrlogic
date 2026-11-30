@@ -64,6 +64,8 @@ struct TelaCheia: View {
             switch id {
             case .agenda: CartaoAgenda(contas: Contas.shared)
             case .emails: CartaoEmails(contas: Contas.shared)
+            case .saude: CartaoSaude(m: Mural.shared)
+            case .fones: CartaoFones(m: Mural.shared)
             case .lembretes: CartaoLembretes(m: Mural.shared)
             case .feriados: CartaoFeriados(m: Mural.shared)
             case .dinheiro: CartaoDinheiro(m: Mural.shared)
@@ -390,6 +392,10 @@ final class Mural: ObservableObject {
     @Published var sobre: CartaoID? // cartão debaixo do mouse, que ganha brilho
     @Published private(set) var revelado = true
     @Published private(set) var historicoDolar: [Double] = []
+    @Published private(set) var acessorios: [Acessorio] = []
+    @Published private(set) var acessoriosLidos = false
+    @Published private(set) var saude: Saude?
+    private var acessoriosEm = Date.distantPast
     @Published var tema: String { didSet { ud.set(tema, forKey: "noticiasTema"); buscarNoticias() } }
     @Published var lugar: String
     @Published private(set) var noticias: [Noticia] = []
@@ -401,7 +407,12 @@ final class Mural: ObservableObject {
     var temCidade: Bool { ud.string(forKey: "tempoCidade") != nil }
 
     private init() {
-        visiveis = Set(ud.stringArray(forKey: "cartoesVisiveis") ?? CartaoID.padrao)
+        var escolhidos = Set(ud.stringArray(forKey: "cartoesVisiveis") ?? CartaoID.padrao)
+        if ud.integer(forKey: "cartoesVersao") < 2 { // cartões novos (Saúde e Fones) aparecem uma vez pra todo mundo
+            escolhidos.formUnion(["saude", "fones"])
+            ud.set(2, forKey: "cartoesVersao")
+        }
+        visiveis = escolhidos
         letreiro = ud.object(forKey: "letreiro") as? Bool ?? true
         letreiroItens = Set(ud.stringArray(forKey: "letreiroItens") ?? Letreiro.allCases.map(\.rawValue))
         lembretes = ud.data(forKey: "lembretes").flatMap { try? JSONDecoder().decode([Lembrete].self, from: $0) } ?? []
@@ -443,7 +454,92 @@ final class Mural: ObservableObject {
         if agora.timeIntervalSince(dinheiroEm) > 600 { buscarDinheiro() }
         if agora.timeIntervalSince(indicadoresEm) > 21_600 { buscarIndicadores() }
         if agora.timeIntervalSince(feriadosEm) > 21_600 { buscarFeriados() }
+        if agora.timeIntervalSince(acessoriosEm) > 60 { buscarAcessorios() }
+        lerSaude()
         Contas.shared.atualizar()
+    }
+
+    // MARK: Fones e saúde
+
+    /// Bateria dos acessórios Bluetooth ligados ao Mac (AirPods, mouse, teclado), do jeito que o macOS informa.
+    func buscarAcessorios() {
+        acessoriosEm = Date()
+        DispatchQueue.global(qos: .utility).async {
+            let processo = Process()
+            processo.executableURL = URL(fileURLWithPath: "/usr/sbin/system_profiler")
+            processo.arguments = ["SPBluetoothDataType", "-json"]
+            let saida = Pipe()
+            processo.standardOutput = saida
+            processo.standardError = FileHandle.nullDevice
+            try? processo.run()
+            let dados = saida.fileHandleForReading.readDataToEndOfFile()
+            processo.waitUntilExit()
+            let lista = Mural.lerAcessorios(dados)
+            DispatchQueue.main.async {
+                principal {
+                    Mural.shared.acessorios = lista
+                    Mural.shared.acessoriosLidos = true
+                }
+            }
+        }
+    }
+
+    nonisolated static func lerAcessorios(_ dados: Data) -> [Acessorio] {
+        guard let j = (try? JSONSerialization.jsonObject(with: dados)) as? [String: Any],
+              let blocos = j["SPBluetoothDataType"] as? [[String: Any]] else { return [] }
+        let nomes = ["Left": "Esquerdo", "Right": "Direito", "Case": "Estojo", "Main": "Bateria"]
+        let ordem = ["Esquerdo": 0, "Direito": 1, "Estojo": 2, "Bateria": 3]
+        var lista: [Acessorio] = []
+        for bloco in blocos {
+            for item in bloco["device_connected"] as? [[String: Any]] ?? [] {
+                for (nome, valor) in item {
+                    guard let info = valor as? [String: Any] else { continue }
+                    let baterias = info.compactMap { chave, v -> Bateria? in
+                        guard chave.hasPrefix("device_batteryLevel"), let texto = v as? String,
+                              let nivel = Int(texto.filter(\.isNumber)) else { return nil }
+                        let parte = String(chave.dropFirst("device_batteryLevel".count))
+                        return Bateria(rotulo: nomes[parte] ?? parte, nivel: nivel)
+                    }
+                    lista.append(Acessorio(nome: nome, tipo: info["device_minorType"] as? String ?? "",
+                                           baterias: baterias.sorted { (ordem[$0.rotulo] ?? 9) < (ordem[$1.rotulo] ?? 9) }))
+                }
+            }
+        }
+        return lista.sorted { $0.nome < $1.nome }
+    }
+
+    /// Onde o atalho Coruja Saúde do iPhone grava (iCloud Drive › Atalhos, ou uma pasta Coruja no iCloud Drive).
+    static let arquivosSaude: [URL] = {
+        let icloud = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Mobile Documents")
+        let teste = ProcessInfo.processInfo.environment["CORUJA_SAUDE"].map { [URL(fileURLWithPath: $0)] } ?? [] // só pra prévia
+        return teste + [
+            icloud.appendingPathComponent("iCloud~is~workflow~my~workflows/Documents/Coruja Saude.json"),
+            icloud.appendingPathComponent("com~apple~CloudDocs/Coruja/Coruja Saude.json"),
+            icloud.appendingPathComponent("com~apple~CloudDocs/Coruja Saude.json"),
+        ]
+    }()
+
+    /// Lê o que o atalho do iPhone gravou. Aceita número ou texto ("72 bpm", "7,5") e o sono em minutos, horas ou segundos.
+    func lerSaude() {
+        guard let url = Mural.arquivosSaude.first(where: { FileManager.default.fileExists(atPath: $0.path) }),
+              let dados = try? Data(contentsOf: url),
+              let j = (try? JSONSerialization.jsonObject(with: dados)) as? [String: Any] else {
+            if saude != nil { saude = nil }
+            return
+        }
+        func numero(_ chaves: [String]) -> Double? {
+            for chave in chaves {
+                guard let v = j.first(where: { $0.key.lowercased() == chave })?.value else { continue }
+                if let n = v as? NSNumber { return n.doubleValue }
+                if let s = v as? String, let d = Double(s.replacingOccurrences(of: ",", with: ".").filter { $0.isNumber || $0 == "." }) { return d }
+            }
+            return nil
+        }
+        var sono = numero(["sono", "sleep"])
+        if let s = sono { sono = s > 1440 ? s / 60 : (s <= 24 ? s * 60 : s) }
+        saude = Saude(batimento: numero(["batimento", "heart", "bpm"]), repouso: numero(["repouso", "resting"]),
+                      passos: numero(["passos", "steps"]), sonoMin: sono,
+                      atualizado: (try? url.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate)
     }
 
     // MARK: Dinheiro, feriados e lembretes
@@ -870,21 +966,23 @@ enum Previsao {
 
 /// Os cartões que dá pra pôr na janela, por assunto. A ordem aqui é a ordem na tela.
 enum CartaoID: String, CaseIterable {
-    case agenda, emails, lembretes, feriados, dinheiro, tempo, noticias, historico, windows
+    case agenda, emails, saude, lembretes, feriados, dinheiro, tempo, noticias, historico, fones, windows
 
     static let grupos = ["Pessoal", "Dinheiro", "Notícias e tempo", "Mac"]
-    static let padrao = ["tempo", "dinheiro", "noticias", "agenda", "emails", "feriados", "historico", "windows"]
+    static let padrao = ["tempo", "dinheiro", "noticias", "agenda", "emails", "saude", "feriados", "historico", "fones", "windows"]
 
     var titulo: String {
         switch self {
         case .agenda: "Agenda"
         case .emails: "E-mails principais"
+        case .saude: "Saúde"
         case .lembretes: "Lembretes"
         case .feriados: "Feriados"
         case .dinheiro: "Dinheiro"
         case .tempo: "Tempo"
         case .noticias: "Notícias"
         case .historico: "Histórico da bateria"
+        case .fones: "Fones e acessórios"
         case .windows: "Vim do Windows"
         }
     }
@@ -893,22 +991,24 @@ enum CartaoID: String, CaseIterable {
         switch self {
         case .agenda: "calendar"
         case .emails: "envelope.fill"
+        case .saude: "heart.fill"
         case .lembretes: "checklist"
         case .feriados: "flag.fill"
         case .dinheiro: "brazilianrealsign.circle.fill"
         case .tempo: "cloud.sun.fill"
         case .noticias: "newspaper.fill"
         case .historico: "chart.line.uptrend.xyaxis"
+        case .fones: "airpodspro"
         case .windows: "laptopcomputer"
         }
     }
 
     var grupo: String {
         switch self {
-        case .agenda, .emails, .lembretes, .feriados: "Pessoal"
+        case .agenda, .emails, .saude, .lembretes, .feriados: "Pessoal"
         case .dinheiro: "Dinheiro"
         case .tempo, .noticias: "Notícias e tempo"
-        case .historico, .windows: "Mac"
+        case .historico, .fones, .windows: "Mac"
         }
     }
 
@@ -917,12 +1017,14 @@ enum CartaoID: String, CaseIterable {
         switch self {
         case .agenda: 220
         case .emails: 360
+        case .saude: 300
         case .lembretes: 210
         case .feriados: 290
         case .dinheiro: 390
         case .tempo: 390
         case .noticias: 400
         case .historico: 320
+        case .fones: 220
         case .windows: 390
         }
     }
@@ -966,6 +1068,27 @@ struct Feriado: Identifiable {
     let data: Date
     let nome: String
     var id: String { "\(data.timeIntervalSince1970)\(nome)" }
+}
+
+struct Bateria: Identifiable {
+    let rotulo: String
+    let nivel: Int
+    var id: String { rotulo }
+}
+
+struct Acessorio: Identifiable {
+    let nome: String
+    let tipo: String
+    let baterias: [Bateria]
+    var id: String { nome }
+}
+
+struct Saude: Equatable {
+    var batimento: Double?
+    var repouso: Double?
+    var passos: Double?
+    var sonoMin: Double?
+    var atualizado: Date?
 }
 
 struct Lembrete: Codable, Identifiable {
@@ -1727,7 +1850,7 @@ struct Planos: View {
                 ])
                 plano("Pro", "R$ \(Servidor.preco) por mês, no Pix ou no cartão", destaque: true, itens: [
                     "Tudo do Grátis", "Você escolhe os cartões da janela", "Letreiro na barra de cima",
-                    "E-mails e agenda do Outlook e do Gmail", "Tempo, notícias e dinheiro", "Feriados e lembretes",
+                    "E-mails e agenda do Outlook e do Gmail", "Tempo, notícias e dinheiro", "Feriados e lembretes", "Saúde do relógio e bateria dos fones",
                     "Histórico da bateria", "Ajustes \"Vim do Windows\"",
                 ])
             }

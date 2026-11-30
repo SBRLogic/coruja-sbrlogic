@@ -2524,6 +2524,11 @@ enum Previa {
             foto(TelaCheia(c: Coruja.shared).frame(width: 1120, height: 780), aparencia, "\(pasta)/janela-\(nome).png")
             foto(Planos(c: Coruja.shared), aparencia, "\(pasta)/planos-\(nome).png")
             foto(EscolherCartoes(m: Mural.shared, c: Coruja.shared), aparencia, "\(pasta)/cartoes-\(nome).png")
+            foto(VStack(spacing: 16) {
+                Cartao(c: Coruja.shared, id: .saude) { CartaoSaude(m: Mural.shared) }
+                Cartao(c: Coruja.shared, id: .fones) { CartaoFones(m: Mural.shared) }
+            }
+            .padding(20).frame(width: 420).background(FundoNoite()), aparencia, "\(pasta)/novos-\(nome).png")
             // Cartão esperando aprovação, pra conferir o desenho sem servidor
             Coruja.shared.pix = CobrancaPix(txid: "previa", valor: Servidor.preco, link: URL(string: "https://pagamento.efipay.com.br"))
             Coruja.shared.pixStatus = "Esperando a aprovação do cartão…"

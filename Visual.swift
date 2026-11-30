@@ -830,3 +830,125 @@ struct CartaoAgenda: View {
         .help(e.lugar == "Reunião online" ? "Entrar na reunião" : "Abrir no \(e.provedor.nome)")
     }
 }
+
+struct CartaoSaude: View {
+    @ObservedObject var m: Mural
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 11) {
+            if let s = m.saude {
+                HStack(spacing: 10) {
+                    // O coração bate no ritmo do último batimento que o relógio mandou
+                    TimelineView(.periodic(from: .now, by: 0.08)) { contexto in
+                        let fase = contexto.date.timeIntervalSinceReferenceDate * (s.batimento ?? 60) / 60
+                        let batida = max(0, sin(fase * 2 * .pi))
+                        Image(systemName: "heart.fill")
+                            .font(.system(size: 26))
+                            .foregroundColor(Estilo.baixa)
+                            .scaleEffect(1 + 0.14 * batida * batida)
+                            .shadow(color: Estilo.baixa.opacity(0.4), radius: 8)
+                    }
+                    .frame(width: 42, height: 42)
+                    VStack(alignment: .leading, spacing: 0) {
+                        Text(s.batimento.map { "\(Int($0.rounded()))" } ?? "–").font(Estilo.serif(40, .regular))
+                            + Text(" bpm").font(Estilo.texto(13, .medio))
+                        Text("Último batimento").font(Estilo.texto(11)).foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                }
+                HStack(spacing: 8) {
+                    bloco("Em repouso", s.repouso.map { "\(Int($0.rounded())) bpm" }, "heart.circle")
+                    bloco("Passos hoje", s.passos.map { Int($0.rounded()).formatted(.number.locale(Locale(identifier: "pt_BR"))) }, "figure.walk")
+                    bloco("Sono", s.sonoMin.map { String(format: "%dh%02d", Int($0) / 60, Int($0) % 60) }, "bed.double.fill")
+                }
+                Text(s.atualizado.flatMap { Noticias.haQuanto($0) }.map { "Atualizado \($0) pelo atalho do iPhone" } ?? "Do atalho Coruja Saúde do iPhone")
+                    .font(Estilo.texto(10))
+                    .foregroundStyle(.tertiary)
+            } else {
+                Vazio(icone: "heart.text.square", titulo: "Seu relógio na Coruja",
+                      texto: "Crie no iPhone o atalho Coruja Saúde: ele grava batimentos, passos e sono no iCloud Drive, e a Coruja mostra aqui.")
+                Button { NSWorkspace.shared.open(URL(string: "https://github.com/SBRLogic/coruja-sbrlogic#sa%C3%BAde-pelo-iphone")!) } label: {
+                    Label("Ver o passo a passo", systemImage: "arrow.up.right.square")
+                }
+                .buttonStyle(BotaoVidro())
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .topLeading)
+    }
+
+    private func bloco(_ nome: String, _ valor: String?, _ icone: String) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Label(nome, systemImage: icone).font(Estilo.texto(10)).foregroundStyle(.secondary)
+            Text(valor ?? "–").font(Estilo.serif(17)).monospacedDigit()
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.horizontal, 9)
+        .padding(.vertical, 7)
+        .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Color.primary.opacity(0.05)))
+    }
+}
+
+struct CartaoFones: View {
+    @ObservedObject var m: Mural
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 11) {
+            if m.acessorios.isEmpty {
+                Vazio(icone: "airpodspro", titulo: m.acessoriosLidos ? "Nada conectado agora" : "Procurando…",
+                      texto: m.acessoriosLidos ? "Conecte os AirPods (ou mouse e teclado Bluetooth) ao Mac pra ver a bateria aqui." : nil)
+            }
+            ForEach(m.acessorios) { a in
+                HStack(spacing: 12) {
+                    Image(systemName: icone(a))
+                        .font(.system(size: 19))
+                        .foregroundColor(Estilo.coral)
+                        .frame(width: 38, height: 38)
+                        .background(Circle().fill(Estilo.coral.opacity(0.14)))
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text(a.nome).font(Estilo.texto(13, .medio)).lineLimit(1)
+                        if a.baterias.isEmpty {
+                            Text("Conectado").font(Estilo.texto(11)).foregroundStyle(.secondary)
+                        } else {
+                            HStack(spacing: 12) { ForEach(a.baterias) { nivel($0) } }
+                        }
+                    }
+                    Spacer()
+                }
+            }
+            HStack {
+                Text("Bateria informada pelo macOS").font(Estilo.texto(10)).foregroundStyle(.tertiary)
+                Spacer()
+                Button { m.buscarAcessorios() } label: { Image(systemName: "arrow.clockwise") }
+                    .buttonStyle(.borderless)
+                    .help("Atualizar")
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .topLeading)
+    }
+
+    private func nivel(_ b: Bateria) -> some View {
+        let cor = b.nivel > 50 ? Estilo.alta : b.nivel > 20 ? Estilo.ambar : Estilo.baixa
+        return VStack(alignment: .leading, spacing: 3) {
+            HStack(spacing: 4) {
+                Text(b.rotulo).font(Estilo.texto(10)).foregroundStyle(.secondary)
+                Text("\(b.nivel)%").font(Estilo.texto(11, .forte)).monospacedDigit()
+            }
+            ZStack(alignment: .leading) {
+                Capsule().fill(Color.primary.opacity(0.08)).frame(width: 64, height: 5)
+                Capsule().fill(cor).frame(width: 64 * CGFloat(min(max(b.nivel, 0), 100)) / 100, height: 5)
+            }
+        }
+    }
+
+    private func icone(_ a: Acessorio) -> String {
+        let nome = a.nome.lowercased()
+        let tipo = a.tipo.lowercased()
+        if nome.contains("airpods pro") { return "airpodspro" }
+        if nome.contains("airpods max") { return "airpodsmax" }
+        if nome.contains("airpods") { return "airpods" }
+        if tipo.contains("mouse") { return "magicmouse" }
+        if tipo.contains("keyboard") { return "keyboard" }
+        if tipo.contains("head") { return "headphones" }
+        return "dot.radiowaves.left.and.right"
+    }
+}
